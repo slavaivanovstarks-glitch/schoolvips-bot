@@ -1,0 +1,1 @@
+# schoolvips-bot
