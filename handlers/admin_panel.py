@@ -1,0 +1,1396 @@
+"""Главная админ-панель владельца беседы (!панель / !админка / /admin) и быстрые команды владельца."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from config import Config
+from database.db import Database
+from services.a2s import parse_server_address, query_cs16_server
+from services.permissions import get_effective_rank, is_chat_owner
+from services.scheduler import restore_user_chat_permissions
+from services.target_resolver import resolve_target_user
+from utils.command_filter import PrefixCommand
+from utils.constants import (
+    BOT_DISPLAY_NAME,
+    CREATOR_RANK_LEVEL,
+    MEMBER_RANK_LEVEL,
+    PERMISSION_KEYS,
+    PERMISSION_LABELS,
+    PET_CATALOG,
+    PetSpecies,
+    get_marriage_tier,
+)
+from utils.formatting import (
+    calculate_level,
+    esc,
+    format_coins,
+    format_duration_ru,
+    user_mention,
+    xp_for_level,
+)
+
+router = Router(name="admin_panel")
+_PET_LIST: list[PetSpecies] = list(PET_CATALOG.values())
+
+
+class AdminInputStates(StatesGroup):
+    find_user = State()
+    set_user_xp = State()
+    set_user_level = State()
+    set_user_balance = State()
+    set_marriage_days = State()
+    create_rank = State()
+    rename_rank = State()
+    set_welcome = State()
+    set_rules = State()
+    add_server = State()
+    set_daily_xp = State()
+    set_daily_coins = State()
+
+
+def _cancel_kb(chat_id: int, back_cb: str | None = None) -> InlineKeyboardMarkup:
+    target = back_cb or f"adm:home:{chat_id}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=target)]]
+    )
+
+
+async def _verify_owner_cb(
+    callback: CallbackQuery, bot: Bot, db: Database, config: Config, chat_id: int
+) -> bool:
+    if not callback.from_user:
+        return False
+    if await is_chat_owner(bot, db, config, chat_id, callback.from_user.id):
+        return True
+    await callback.answer(
+        "👑 Доступ запрещён! Главная админ-панель доступна только владельцу беседы.",
+        show_alert=True,
+    )
+    return False
+
+
+# ==============================================================================
+# Генерация экранов Главной Админ-Панели
+# ==============================================================================
+async def _render_home(db: Database, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    chat = await db.ensure_chat(chat_id)
+    stats = await db.get_chat_stats(chat_id)
+    title = esc(chat["title"] or f"Чат {chat_id}")
+    w_status = "✅ Вкл" if chat["welcome_enabled"] else "❌ Выкл"
+
+    text = (
+        f"👑 <b>Главная админ-панель — {esc(BOT_DISPLAY_NAME)}</b>\n"
+        f"💬 Беседа: <b>{title}</b> (<code>{chat_id}</code>)\n\n"
+        f"📊 <b>Сводка беседы:</b>\n"
+        f"• 👥 Участников в базе: <b>{stats['members']}</b>\n"
+        f"• 💬 Всего сообщений: <b>{stats['messages']}</b>\n"
+        f"• 💍 Активных браков: <b>{stats['marriages']}</b>\n"
+        f"• 🐾 Питомцев: <b>{stats['pets']}</b>\n"
+        f"• 🖥 Серверов CS 1.6: <b>{stats['servers']}</b>\n"
+        f"• 🔨 Банов / 🔇 Мутов: <b>{stats['active_bans']}</b> / <b>{stats['active_mutes']}</b>\n"
+        f"• 👋 Автоприветствие: <b>{w_status}</b>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="👤 Участники (Опыт / Баланс / Питомцы / Ранги)", callback_data=f"adm:users:{chat_id}:0")],
+            [
+                InlineKeyboardButton(text="🎖 Ранги и права", callback_data=f"adm:ranks:{chat_id}"),
+                InlineKeyboardButton(text="🖥 Серверы CS 1.6", callback_data=f"adm:servers:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="👋 Приветствие / Правила", callback_data=f"adm:texts:{chat_id}"),
+                InlineKeyboardButton(text="⚙️ Настройки бота", callback_data=f"adm:cfg:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 Бэкап БД", callback_data=f"adm:backup:{chat_id}"),
+                InlineKeyboardButton(text="✖️ Закрыть", callback_data=f"adm:close:{chat_id}"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+async def _render_users_list(
+    db: Database, chat_id: int, page: int = 0
+) -> tuple[str, InlineKeyboardMarkup]:
+    per_page = 8
+    members = await db.list_recent_members(chat_id, limit=per_page + 1, offset=page * per_page)
+    has_next = len(members) > per_page
+    members = members[:per_page]
+
+    lines = [
+        "👤 <b>Управление участниками</b>\n",
+        "Выберите участника из списка ниже или найдите его по <code>@username</code> / <code>ID</code>:\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="🔍 Найти по @username или ID", callback_data=f"adm:ufind:{chat_id}")]
+    ]
+    for m in members:
+        uid = int(m["user_id"])
+        name = (m["full_name"] or f"ID {uid}")[:24]
+        lvl = calculate_level(int(m["xp"]))[0]
+        rows.append([
+            InlineKeyboardButton(
+                text=f"👤 {name} | Ур.{lvl} | {m['balance']} SV",
+                callback_data=f"adm:user:{chat_id}:{uid}",
+            )
+        ])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"adm:users:{chat_id}:{page - 1}"))
+    if has_next:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"adm:users:{chat_id}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_user_card(
+    bot: Bot, db: Database, config: Config, chat_id: int, uid: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    m = await db.get_member_with_user(chat_id, uid)
+    rank = await get_effective_rank(bot, db, config, chat_id, uid)
+    pet = await db.get_pet(chat_id, uid)
+    marriage = await db.get_marriage(chat_id, uid)
+    chat = await db.ensure_chat(chat_id)
+
+    name = m["full_name"] or f"ID {uid}"
+    lvl, cur_xp, need_xp = calculate_level(int(m["xp"]))
+
+    if pet:
+        sp = PET_CATALOG.get(pet["species_id"])
+        pet_str = f"{sp.emoji if sp else '🐾'} {esc(pet['nickname'])} (ур. {pet['level']})"
+    else:
+        pet_str = "Нет"
+
+    if marriage:
+        dur = max(0, int(time.time()) - int(marriage["married_at"]))
+        tier = get_marriage_tier(dur)
+        spouse_id = int(marriage["user2_id"]) if int(marriage["user1_id"]) == uid else int(marriage["user1_id"])
+        spouse_name = marriage["user2_name"] if int(marriage["user1_id"]) == uid else marriage["user1_name"]
+        mar_str = f"{tier.emoji} {esc(tier.title)} с {user_mention(spouse_id, spouse_name)} ({format_duration_ru(dur, compact=True)})"
+    else:
+        mar_str = "Нет"
+
+    text = (
+        f"👤 <b>Карточка участника (Админ-панель)</b>\n\n"
+        f"🪪 Имя: {user_mention(uid, name)} (<code>{uid}</code>)\n"
+        f"🎖 Ранг: {esc(rank['emoji'])} <b>{esc(rank['name'])}</b> [{rank['level']}]\n"
+        f"⭐ Уровень: <b>{lvl}</b> • Опыт: <b>{m['xp']} XP</b> ({cur_xp}/{need_xp})\n"
+        f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
+        f"🐾 Питомец: <b>{pet_str}</b>\n"
+        f"💍 Брак: {mar_str}\n"
+        f"❤️ Репутация: <b>{m['reputation']}</b> • ⚠️ Преды: <b>{m['warns_count']}/{chat['max_warns']}</b>"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✨ Опыт / Уровень", callback_data=f"adm:uxp:{chat_id}:{uid}"),
+                InlineKeyboardButton(text="💰 Баланс SV", callback_data=f"adm:ubal:{chat_id}:{uid}"),
+            ],
+            [
+                InlineKeyboardButton(text="🐾 Питомец", callback_data=f"adm:upet:{chat_id}:{uid}"),
+                InlineKeyboardButton(text="🎖 Ранг", callback_data=f"adm:urank:{chat_id}:{uid}"),
+            ],
+            [
+                InlineKeyboardButton(text="💍 Брак", callback_data=f"adm:umar:{chat_id}:{uid}"),
+                InlineKeyboardButton(text="🛡 Модерация", callback_data=f"adm:umod:{chat_id}:{uid}"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ К участникам", callback_data=f"adm:users:{chat_id}:0"),
+                InlineKeyboardButton(text="🏠 Главная", callback_data=f"adm:home:{chat_id}"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+# ==============================================================================
+# Команды входа в Админ-Панель (!панель / !админка / /admin)
+# ==============================================================================
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("панель", "админка", "админпанель", "админ панель", "admin"),
+)
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    Command("admin", "panel"),
+)
+async def cmd_open_admin_panel_group(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    """Открыть Главную Админ-Панель в беседе (только владелец беседы)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply(
+            "👑 <b>Главная админ-панель доступна исключительно владельцу беседы!</b>"
+        )
+        return
+
+    await state.clear()
+    text, kb = await _render_home(db, message.chat.id)
+    await message.reply(text, reply_markup=kb)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    PrefixCommand("панель", "админка", "admin"),
+)
+@router.message(F.chat.type == ChatType.PRIVATE, Command("admin", "panel"))
+async def cmd_open_admin_panel_dm(
+    message: Message, db: Database, config: Config, state: FSMContext
+) -> None:
+    """Открыть Главную Админ-Панель в ЛС бота с выбором управляемой беседы."""
+    if not message.from_user:
+        return
+    await state.clear()
+    chats = await db.get_owner_chats(message.from_user.id, config.owner_ids)
+    if not chats:
+        await message.reply(
+            "👑 У вас пока нет привязанных бесед, где вы являетесь владельцем.\n\n"
+            "Добавьте бота в беседу проекта <b>SchoolVips</b>, выдайте ему права администратора "
+            "и напишите там любое сообщение (или <code>!панель</code>)."
+        )
+        return
+
+    if len(chats) == 1:
+        text, kb = await _render_home(db, int(chats[0]["chat_id"]))
+        await message.reply(text, reply_markup=kb)
+        return
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"💬 {c['title'] or c['chat_id']}",
+                callback_data=f"adm:home:{c['chat_id']}",
+            )
+        ]
+        for c in chats
+    ]
+    await message.reply(
+        "👑 <b>Выберите беседу для управления:</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.message(StateFilter(AdminInputStates), PrefixCommand("отмена"))
+@router.message(StateFilter(AdminInputStates), Command("cancel"))
+async def cmd_cancel_fsm(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.reply("✅ Текущий ввод в админ-панели отменён.")
+
+
+# ==============================================================================
+# Быстрые текстовые команды владельца прямо в беседе
+# ==============================================================================
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("выдать опыт", "забрать опыт", "установить опыт", "установить уровень"),
+)
+async def cmd_owner_xp_quick(
+    message: Message, cmd_args: str, cmd_matched: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """Быстрое управление опытом/уровнем участников (только владелец)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply("❌ Управлять опытом и уровнем участников может только владелец беседы.")
+        return
+
+    target, rest = await resolve_target_user(message, cmd_args, db, bot)
+    val_token = rest.strip().split()[0] if rest.strip() else ""
+    if not target or not val_token.isdigit():
+        await message.reply(
+            f"📝 <b>Использование:</b> <code>!{esc(cmd_matched)} [@user или ответ] &lt;число&gt;</code>"
+        )
+        return
+
+    amount = int(val_token)
+    if cmd_matched == "выдать опыт":
+        new_xp, new_lvl, _ = await db.add_xp(message.chat.id, target.user_id, amount)
+        action_str = f"выдано <b>+{amount} XP</b>"
+    elif cmd_matched == "забрать опыт":
+        new_xp, new_lvl, _ = await db.add_xp(message.chat.id, target.user_id, -amount)
+        action_str = f"списано <b>-{amount} XP</b>"
+    elif cmd_matched == "установить уровень":
+        target_xp = xp_for_level(max(1, amount))
+        new_xp, new_lvl = await db.set_xp(message.chat.id, target.user_id, target_xp)
+        action_str = f"установлен <b>{new_lvl} уровень</b>"
+    else:
+        new_xp, new_lvl = await db.set_xp(message.chat.id, target.user_id, amount)
+        action_str = f"установлено <b>{new_xp} XP</b>"
+
+    await message.reply(
+        f"👑 Участнику {user_mention(target.user_id, target.full_name)} {action_str}!\n"
+        f"📊 Текущее состояние: <b>{new_xp} XP</b> (уровень <b>{new_lvl}</b>)."
+    )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("выдать баланс", "забрать баланс", "установить баланс"),
+)
+async def cmd_owner_balance_quick(
+    message: Message, cmd_args: str, cmd_matched: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """Быстрое управление балансом SV-коинов (только владелец)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply("❌ Управлять игровым балансом может только владелец беседы.")
+        return
+
+    target, rest = await resolve_target_user(message, cmd_args, db, bot)
+    val_token = rest.strip().split()[0] if rest.strip() else ""
+    if not target or not val_token.isdigit():
+        await message.reply(
+            f"📝 <b>Использование:</b> <code>!{esc(cmd_matched)} [@user или ответ] &lt;сумма&gt;</code>"
+        )
+        return
+
+    amount = int(val_token)
+    if cmd_matched == "выдать баланс":
+        new_bal = await db.add_balance(message.chat.id, target.user_id, amount)
+        verb = f"выдано <b>+{format_coins(amount)}</b>"
+    elif cmd_matched == "забрать баланс":
+        new_bal = await db.add_balance(message.chat.id, target.user_id, -amount)
+        verb = f"списано <b>-{format_coins(amount)}</b>"
+    else:
+        new_bal = await db.set_balance(message.chat.id, target.user_id, amount)
+        verb = f"установлен баланс <b>{format_coins(new_bal)}</b>"
+
+    await message.reply(
+        f"👑 Участнику {user_mention(target.user_id, target.full_name)} {verb}!\n"
+        f"💰 Текущий баланс: <b>{format_coins(new_bal)}</b>."
+    )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("выдать питомца"),
+)
+async def cmd_owner_give_pet_quick(
+    message: Message, cmd_args: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """Выдать любого питомца участнику (только владелец)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply("❌ Выдавать питомцев может только владелец беседы.")
+        return
+
+    target, rest = await resolve_target_user(message, cmd_args, db, bot)
+    q = rest.strip().lower()
+    if not target or not q:
+        catalog_hint = "\n".join(f"{i}. {sp.emoji} {sp.name}" for i, sp in enumerate(_PET_LIST, 1))
+        await message.reply(
+            f"📝 <b>Использование:</b> <code>!выдать питомца [@user или ответ] &lt;номер/название&gt;</code>\n\n{catalog_hint}"
+        )
+        return
+
+    chosen: PetSpecies | None = None
+    if q.isdigit() and 1 <= int(q) <= len(_PET_LIST):
+        chosen = _PET_LIST[int(q) - 1]
+    else:
+        for sp in _PET_LIST:
+            if q in sp.name.lower() or q == sp.species_id:
+                chosen = sp
+                break
+
+    if not chosen:
+        await message.reply("❌ Питомец с таким номером/названием не найден.")
+        return
+
+    await db.create_or_replace_pet(
+        message.chat.id, target.user_id, chosen.species_id, chosen.name, level=1
+    )
+    await message.reply(
+        f"👑 Участнику {user_mention(target.user_id, target.full_name)} выдан питомец "
+        f"{chosen.emoji} <b>{esc(chosen.name)}</b> (1 ур.)!"
+    )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("забрать питомца"),
+)
+async def cmd_owner_take_pet_quick(
+    message: Message, cmd_args: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """Забрать питомца у участника (только владелец)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply("❌ Забирать питомцев может только владелец беседы.")
+        return
+
+    target, _ = await resolve_target_user(message, cmd_args, db, bot)
+    if not target:
+        await message.reply("📝 Ответьте на сообщение участника или укажите <code>@username</code>.")
+        return
+
+    removed = await db.delete_pet(message.chat.id, target.user_id)
+    if not removed:
+        await message.reply(f"ℹ️ У {user_mention(target.user_id, target.full_name)} нет питомца.")
+        return
+
+    await message.reply(
+        f"👑 У участника {user_mention(target.user_id, target.full_name)} изъят питомец."
+    )
+
+
+# ==============================================================================
+# Интерактивные обработчики callback Главной Админ-Панели
+# ==============================================================================
+@router.callback_query(F.data.startswith("adm:"))
+async def cb_admin_panel(
+    callback: CallbackQuery, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    if not callback.data or not callback.message or not callback.from_user:
+        return
+    parts = callback.data.split(":")
+    if len(parts) < 3:
+        return
+
+    section = parts[1]
+    chat_id = int(parts[2])
+
+    if not await _verify_owner_cb(callback, bot, db, config, chat_id):
+        return
+
+    # Сброс FSM при переходах по меню
+    if section not in ("ufind",):
+        await state.clear()
+
+    # ----- Главная и закрытие -----
+    if section == "close":
+        try:
+            await callback.message.delete()
+        except TelegramBadRequest:
+            await callback.message.edit_text("👑 Админ-панель закрыта.")
+        await callback.answer()
+        return
+
+    if section == "home":
+        text, kb = await _render_home(db, chat_id)
+        await _safe_edit(callback, text, kb)
+        return
+
+    # ----- Список и поиск участников -----
+    if section == "users":
+        page = int(parts[3]) if len(parts) > 3 else 0
+        text, kb = await _render_users_list(db, chat_id, page)
+        await _safe_edit(callback, text, kb)
+        return
+
+    if section == "ufind":
+        await state.set_state(AdminInputStates.find_user)
+        await state.update_data(adm_chat_id=chat_id)
+        await _safe_edit(
+            callback,
+            "🔍 <b>Поиск участника</b>\n\nОтправьте <code>@username</code> или числовой <code>Telegram ID</code> участника:",
+            _cancel_kb(chat_id, f"adm:users:{chat_id}:0"),
+        )
+        return
+
+    if section == "user" and len(parts) >= 4:
+        uid = int(parts[3])
+        text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+        await _safe_edit(callback, text, kb)
+        return
+
+    # ----- Опыт и уровень участника -----
+    if section == "uxp" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "setxp":
+                await state.set_state(AdminInputStates.set_user_xp)
+                await state.update_data(adm_chat_id=chat_id, target_uid=uid)
+                await _safe_edit(
+                    callback,
+                    f"✨ Введите новое точное количество <b>опыта (XP)</b> для пользователя <code>{uid}</code> (целое число ≥ 0):",
+                    _cancel_kb(chat_id, f"adm:uxp:{chat_id}:{uid}"),
+                )
+                return
+            if op == "setlvl":
+                await state.set_state(AdminInputStates.set_user_level)
+                await state.update_data(adm_chat_id=chat_id, target_uid=uid)
+                await _safe_edit(
+                    callback,
+                    f"⭐ Введите новый <b>уровень</b> для пользователя <code>{uid}</code> (целое число ≥ 1):",
+                    _cancel_kb(chat_id, f"adm:uxp:{chat_id}:{uid}"),
+                )
+                return
+            delta = int(op)
+            await db.add_xp(chat_id, uid, delta)
+            await callback.answer(f"Опыт изменён ({delta:+d} XP) ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        lvl, cur, need = calculate_level(int(m["xp"]))
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="+5 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:5"),
+                    InlineKeyboardButton(text="+25 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:25"),
+                    InlineKeyboardButton(text="+100 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:100"),
+                ],
+                [
+                    InlineKeyboardButton(text="-5 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:-5"),
+                    InlineKeyboardButton(text="-25 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:-25"),
+                    InlineKeyboardButton(text="-100 XP", callback_data=f"adm:uxp:{chat_id}:{uid}:-100"),
+                ],
+                [
+                    InlineKeyboardButton(text="✏️ Задать XP", callback_data=f"adm:uxp:{chat_id}:{uid}:setxp"),
+                    InlineKeyboardButton(text="⭐ Задать уровень", callback_data=f"adm:uxp:{chat_id}:{uid}:setlvl"),
+                ],
+                [InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"✨ <b>Опыт и уровень — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"⭐ Уровень: <b>{lvl}</b>\n"
+            f"✨ Опыт: <b>{m['xp']} XP</b> ({cur}/{need})",
+            kb,
+        )
+        return
+
+    # ----- Игровой баланс участника -----
+    if section == "ubal" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "set":
+                await state.set_state(AdminInputStates.set_user_balance)
+                await state.update_data(adm_chat_id=chat_id, target_uid=uid)
+                await _safe_edit(
+                    callback,
+                    f"💰 Введите новый точный баланс <b>SV-коинов</b> для <code>{uid}</code> (целое число ≥ 0):",
+                    _cancel_kb(chat_id, f"adm:ubal:{chat_id}:{uid}"),
+                )
+                return
+            delta = int(op)
+            await db.add_balance(chat_id, uid, delta)
+            await callback.answer(f"Баланс изменён ({delta:+d} SV) ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="+100 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:100"),
+                    InlineKeyboardButton(text="+500 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:500"),
+                    InlineKeyboardButton(text="+2500 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:2500"),
+                ],
+                [
+                    InlineKeyboardButton(text="-100 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:-100"),
+                    InlineKeyboardButton(text="-500 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:-500"),
+                    InlineKeyboardButton(text="-2500 SV", callback_data=f"adm:ubal:{chat_id}:{uid}:-2500"),
+                ],
+                [InlineKeyboardButton(text="✏️ Задать точный баланс", callback_data=f"adm:ubal:{chat_id}:{uid}:set")],
+                [InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"💰 <b>Баланс — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущий баланс: <b>{format_coins(m['balance'])}</b>",
+            kb,
+        )
+        return
+
+    # ----- Питомец участника (выдать / прокачать / забрать) -----
+    if section == "upet" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) >= 5:
+            op = parts[4]
+            if op == "give" and len(parts) == 6:
+                sp_id = parts[5]
+                sp = PET_CATALOG.get(sp_id)
+                if sp:
+                    await db.create_or_replace_pet(chat_id, uid, sp.species_id, sp.name, level=1)
+                    await callback.answer(f"Выдан питомец {sp.emoji} {sp.name} ✅")
+            elif op == "del":
+                await db.delete_pet(chat_id, uid)
+                await callback.answer("Питомец изъят 🗑")
+            elif op in ("lvlup", "lvldn"):
+                pet = await db.get_pet(chat_id, uid)
+                if pet:
+                    new_lvl = max(1, int(pet["level"]) + (1 if op == "lvlup" else -1))
+                    await db.update_pet(chat_id, uid, level=new_lvl)
+                    await callback.answer(f"Уровень питомца: {new_lvl} ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        pet = await db.get_pet(chat_id, uid)
+        rows: list[list[InlineKeyboardButton]] = []
+        if pet:
+            sp = PET_CATALOG.get(pet["species_id"])
+            pet_info = f"{sp.emoji if sp else '🐾'} <b>{esc(pet['nickname'])}</b> (ур. <b>{pet['level']}</b>)"
+            rows.append([
+                InlineKeyboardButton(text="⬆️ +1 ур.", callback_data=f"adm:upet:{chat_id}:{uid}:lvlup"),
+                InlineKeyboardButton(text="⬇️ -1 ур.", callback_data=f"adm:upet:{chat_id}:{uid}:lvldn"),
+                InlineKeyboardButton(text="🗑 Забрать", callback_data=f"adm:upet:{chat_id}:{uid}:del"),
+            ])
+        else:
+            pet_info = "<i>Нет питомца</i>"
+
+        # Кнопки выдачи любого питомца из каталога
+        pair: list[InlineKeyboardButton] = []
+        for sp in _PET_LIST:
+            pair.append(
+                InlineKeyboardButton(
+                    text=f"➕ {sp.emoji} {sp.name}",
+                    callback_data=f"adm:upet:{chat_id}:{uid}:give:{sp.species_id}",
+                )
+            )
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+
+        await _safe_edit(
+            callback,
+            f"🐾 <b>Управление питомцем — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущий питомец: {pet_info}\n\n"
+            f"Выберите действие или питомца для выдачи:",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Ранг участника -----
+    if section == "urank" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            new_lvl = int(parts[4])
+            if new_lvl >= CREATOR_RANK_LEVEL:
+                await callback.answer("👑 Ранг Создателя нельзя передать!", show_alert=True)
+                return
+            if await is_chat_owner(bot, db, config, chat_id, uid):
+                await callback.answer("👑 Владелец всегда сохраняет ранг Создателя!", show_alert=True)
+                return
+            await db.set_member_fields(chat_id, uid, rank_level=new_lvl)
+            await callback.answer(f"Назначен ранг уровня {new_lvl} ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        cur_rank = await get_effective_rank(bot, db, config, chat_id, uid)
+        ranks = await db.get_ranks(chat_id, ascending=False)
+        rows = []
+        for r in ranks:
+            lvl = int(r["level"])
+            if lvl == CREATOR_RANK_LEVEL:
+                continue  # Создатель строго только для владельца!
+            mark = "✅ " if lvl == int(cur_rank["level"]) else ""
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{mark}{r['emoji']} [{lvl}] {r['name']}",
+                    callback_data=f"adm:urank:{chat_id}:{uid}:{lvl}",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+        await _safe_edit(
+            callback,
+            f"🎖 <b>Выбор ранга — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущий ранг: {esc(cur_rank['emoji'])} <b>{esc(cur_rank['name'])}</b> [{cur_rank['level']}]\n"
+            f"<i>(Ранг Создателя закреплён строго за владельцем беседы)</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Брак участника -----
+    if section == "umar" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "div":
+                await db.delete_marriage(chat_id, uid)
+                await callback.answer("Брак расторгнут 💔")
+            elif op == "days":
+                await state.set_state(AdminInputStates.set_marriage_days)
+                await state.update_data(adm_chat_id=chat_id, target_uid=uid)
+                await _safe_edit(
+                    callback,
+                    "💍 Введите желаемый <b>стаж брака в днях</b> (например: <code>95</code> для Крепкого, <code>185</code> для Золотого, <code>370</code> для Лучшего брака SV):",
+                    _cancel_kb(chat_id, f"adm:umar:{chat_id}:{uid}"),
+                )
+                return
+
+        m = await db.get_member_with_user(chat_id, uid)
+        marriage = await db.get_marriage(chat_id, uid)
+        rows = []
+        if marriage:
+            dur = max(0, int(time.time()) - int(marriage["married_at"]))
+            tier = get_marriage_tier(dur)
+            info = (
+                f"Пара: {user_mention(int(marriage['user1_id']), marriage['user1_name'])} ❤️ "
+                f"{user_mention(int(marriage['user2_id']), marriage['user2_name'])}\n"
+                f"Статус: <b>{tier.emoji} {esc(tier.title)}</b>\n"
+                f"Стаж: <b>{format_duration_ru(dur)}</b>"
+            )
+            rows.append([InlineKeyboardButton(text="📅 Изменить стаж (дни)", callback_data=f"adm:umar:{chat_id}:{uid}:days")])
+            rows.append([InlineKeyboardButton(text="💔 Принудительно развести", callback_data=f"adm:umar:{chat_id}:{uid}:div")])
+        else:
+            info = "<i>Участник не состоит в браке.</i>"
+
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+        await _safe_edit(
+            callback,
+            f"💍 <b>Брак — {user_mention(uid, m['full_name'])}</b>\n\n{info}",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Модерация участника -----
+    if section == "umod" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "clrwarn":
+                await db.set_member_fields(chat_id, uid, warns_count=0)
+                await callback.answer("Предупреждения обнулены ✅")
+            elif op == "unmute":
+                try:
+                    await restore_user_chat_permissions(bot, chat_id, uid)
+                except TelegramAPIError:
+                    pass
+                await db.deactivate_punishments(chat_id, uid, "mute")
+                await callback.answer("Мут снят 🔊")
+            elif op == "unban":
+                try:
+                    await bot.unban_chat_member(chat_id=chat_id, user_id=uid, only_if_banned=True)
+                except TelegramAPIError:
+                    pass
+                await db.deactivate_punishments(chat_id, uid, "ban")
+                await callback.answer("Бан снят ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="♻️ Обнулить предупреждения", callback_data=f"adm:umod:{chat_id}:{uid}:clrwarn")],
+                [
+                    InlineKeyboardButton(text="🔊 Снять мут", callback_data=f"adm:umod:{chat_id}:{uid}:unmute"),
+                    InlineKeyboardButton(text="✅ Снять бан", callback_data=f"adm:umod:{chat_id}:{uid}:unban"),
+                ],
+                [InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"🛡 <b>Модерация — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"⚠️ Предупреждений: <b>{m['warns_count']}</b>",
+            kb,
+        )
+        return
+
+    # ----- Управление рангами -----
+    if section == "ranks":
+        ranks = await db.get_ranks(chat_id, ascending=False)
+        rows = [[InlineKeyboardButton(text="➕ Создать новый ранг", callback_data=f"adm:rnew:{chat_id}")]]
+        for r in ranks:
+            lvl = int(r["level"])
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{r['emoji']} [{lvl}] {r['name']}",
+                    callback_data=f"adm:redit:{chat_id}:{lvl}",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+        await _safe_edit(
+            callback,
+            "🎖 <b>Управление рангами беседы</b>\n\nВыберите ранг для переименования, настройки прав или удаления:",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    if section == "rnew":
+        await state.set_state(AdminInputStates.create_rank)
+        await state.update_data(adm_chat_id=chat_id)
+        await _safe_edit(
+            callback,
+            "➕ <b>Создание нового ранга</b>\n\n"
+            "Отправьте уровень (от 1 до 99) и название через пробел.\n"
+            "<b>Пример:</b> <code>5 Куратор JailBreak</code>",
+            _cancel_kb(chat_id, f"adm:ranks:{chat_id}"),
+        )
+        return
+
+    if section == "redit" and len(parts) >= 4:
+        lvl = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "ren":
+                await state.set_state(AdminInputStates.rename_rank)
+                await state.update_data(adm_chat_id=chat_id, rank_level=lvl)
+                await _safe_edit(
+                    callback,
+                    f"✏️ Введите новое название для ранга уровня <code>{lvl}</code>:",
+                    _cancel_kb(chat_id, f"adm:redit:{chat_id}:{lvl}"),
+                )
+                return
+            if op == "del":
+                ok = await db.delete_rank(chat_id, lvl)
+                if ok:
+                    await callback.answer("Ранг удалён 🗑")
+                    # Возврат к списку рангов
+                    ranks = await db.get_ranks(chat_id, ascending=False)
+                    rows = [[InlineKeyboardButton(text="➕ Создать новый ранг", callback_data=f"adm:rnew:{chat_id}")]]
+                    for r in ranks:
+                        rows.append([
+                            InlineKeyboardButton(
+                                text=f"{r['emoji']} [{r['level']}] {r['name']}",
+                                callback_data=f"adm:redit:{chat_id}:{r['level']}",
+                            )
+                        ])
+                    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+                    await _safe_edit(callback, "🎖 <b>Управление рангами беседы</b>", InlineKeyboardMarkup(inline_keyboard=rows))
+                    return
+                await callback.answer("❌ Этот ранг нельзя удалить.", show_alert=True)
+                return
+            if op in PERMISSION_KEYS:
+                await db.toggle_rank_permission(chat_id, lvl, op)
+                await callback.answer("Право обновлено ✅")
+
+        rank = await db.get_rank(chat_id, lvl)
+        if not rank:
+            await callback.answer("Ранг не найден.", show_alert=True)
+            return
+
+        rows = [
+            [InlineKeyboardButton(text="✏️ Переименовать ранг", callback_data=f"adm:redit:{chat_id}:{lvl}:ren")]
+        ]
+        if lvl not in (MEMBER_RANK_LEVEL, CREATOR_RANK_LEVEL):
+            for pk in PERMISSION_KEYS:
+                mark = "✅" if rank.get(pk) else "❌"
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"{mark} {PERMISSION_LABELS[pk]}",
+                        callback_data=f"adm:redit:{chat_id}:{lvl}:{pk}",
+                    )
+                ])
+            rows.append([InlineKeyboardButton(text="🗑 Удалить ранг", callback_data=f"adm:redit:{chat_id}:{lvl}:del")])
+
+        rows.append([InlineKeyboardButton(text="⬅️ К списку рангов", callback_data=f"adm:ranks:{chat_id}")])
+        extra = (
+            "\n<i>Ранг Создателя закреплён строго за владельцем и всегда имеет полные права.</i>"
+            if lvl == CREATOR_RANK_LEVEL
+            else ""
+        )
+        await _safe_edit(
+            callback,
+            f"🎖 <b>Редактирование ранга</b>\n\n"
+            f"{esc(rank['emoji'])} <b>{esc(rank['name'])}</b> (уровень <code>{lvl}</code>){extra}",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Приветствие и Правила -----
+    if section == "texts":
+        if len(parts) == 4:
+            op = parts[3]
+            chat = await db.ensure_chat(chat_id)
+            if op == "wtog":
+                await db.update_chat_fields(chat_id, welcome_enabled=0 if chat["welcome_enabled"] else 1)
+                await callback.answer("Статус приветствия изменён ✅")
+            elif op == "wreset":
+                await db.update_chat_fields(chat_id, welcome_text=None, welcome_enabled=1)
+                await callback.answer("Приветствие сброшено к стандарту 🔄")
+            elif op == "wdel":
+                await db.update_chat_fields(chat_id, welcome_text="", welcome_enabled=0)
+                await callback.answer("Приветствие удалено 🗑")
+            elif op == "rreset":
+                await db.update_chat_fields(chat_id, rules_text=None)
+                await callback.answer("Правила сброшены к стандарту 🔄")
+            elif op == "rdel":
+                await db.update_chat_fields(chat_id, rules_text="")
+                await callback.answer("Правила удалены 🗑")
+            elif op == "wedit":
+                await state.set_state(AdminInputStates.set_welcome)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "👋 <b>Новый текст приветствия</b>\n\n"
+                    "Отправьте новый текст. Доступные переменные:\n"
+                    "<code>{name}</code>, <code>{username}</code>, <code>{chat}</code>, <code>{count}</code>, <code>{rules}</code>",
+                    _cancel_kb(chat_id, f"adm:texts:{chat_id}"),
+                )
+                return
+            elif op == "redit":
+                await state.set_state(AdminInputStates.set_rules)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "📜 <b>Новые правила беседы</b>\n\nОтправьте текст правил:",
+                    _cancel_kb(chat_id, f"adm:texts:{chat_id}"),
+                )
+                return
+
+        chat = await db.ensure_chat(chat_id)
+        w_mark = "✅ Включено" if chat["welcome_enabled"] else "❌ Выключено"
+        w_raw = chat["welcome_text"]
+        w_custom = "Удалено" if w_raw == "" else ("Стандарт SchoolVips" if w_raw is None else "Свой текст")
+        r_raw = chat["rules_text"]
+        r_custom = "Удалены" if r_raw == "" else ("Стандарт SchoolVips" if r_raw is None else "Свои правила")
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"👋 Автоприветствие: {w_mark}", callback_data=f"adm:texts:{chat_id}:wtog")],
+                [
+                    InlineKeyboardButton(text="✏️ Приветствие", callback_data=f"adm:texts:{chat_id}:wedit"),
+                    InlineKeyboardButton(text="🗑 Удалить", callback_data=f"adm:texts:{chat_id}:wdel"),
+                    InlineKeyboardButton(text="🔄 Стандарт", callback_data=f"adm:texts:{chat_id}:wreset"),
+                ],
+                [
+                    InlineKeyboardButton(text="✏️ Правила", callback_data=f"adm:texts:{chat_id}:redit"),
+                    InlineKeyboardButton(text="🗑 Удалить", callback_data=f"adm:texts:{chat_id}:rdel"),
+                    InlineKeyboardButton(text="🔄 Стандарт", callback_data=f"adm:texts:{chat_id}:rreset"),
+                ],
+                [InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"👋 <b>Приветствие и 📜 Правила</b>\n\n"
+            f"• Автоприветствие: <b>{w_mark}</b> ({w_custom})\n"
+            f"• Правила беседы: <b>{r_custom}</b>",
+            kb,
+        )
+        return
+
+    # ----- Серверы CS 1.6 -----
+    if section == "servers":
+        if len(parts) == 4 and parts[3] == "add":
+            await state.set_state(AdminInputStates.add_server)
+            await state.update_data(adm_chat_id=chat_id)
+            await _safe_edit(
+                callback,
+                "🖥 <b>Добавление сервера CS 1.6</b>\n\n"
+                "Отправьте адрес в формате <code>IP:PORT [название]</code>:\n"
+                "<b>Пример:</b> <code>46.174.50.100:27015 [JB] ПОБЕГ ИЗ ШКОЛЫ 12+</code>",
+                _cancel_kb(chat_id, f"adm:servers:{chat_id}"),
+            )
+            return
+        if len(parts) == 5 and parts[3] == "del":
+            await db.remove_server(chat_id, int(parts[4]))
+            await callback.answer("Сервер удалён 🗑")
+
+        servers = await db.list_servers(chat_id)
+        lines = ["🖥 <b>Серверы CS 1.6 проекта SchoolVips</b>\n"]
+        rows = [[InlineKeyboardButton(text="➕ Добавить сервер (IP:PORT)", callback_data=f"adm:servers:{chat_id}:add")]]
+        if not servers:
+            lines.append("<i>Серверы ещё не добавлены. Можно добавить здесь или командой <code>+сервер IP</code>.</i>")
+        else:
+            for idx, s in enumerate(servers, start=1):
+                addr = f"{s['host']}:{s['port']}"
+                label = s["custom_name"] or addr
+                lines.append(f"{idx}. <code>{esc(addr)}</code> — {esc(label)}")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"🗑 Удалить #{idx} ({addr})",
+                        callback_data=f"adm:servers:{chat_id}:del:{s['id']}",
+                    )
+                ])
+        rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+        await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+
+    # ----- Настройки бота и экономики -----
+    if section == "cfg":
+        chat = await db.ensure_chat(chat_id)
+        if len(parts) == 4:
+            op = parts[3]
+            if op == "fun":
+                await db.update_chat_fields(chat_id, fun_enabled=0 if chat["fun_enabled"] else 1)
+                await callback.answer("Настройка веселья обновлена ✅")
+            elif op == "mar":
+                await db.update_chat_fields(chat_id, marriages_enabled=0 if chat["marriages_enabled"] else 1)
+                await callback.answer("Настройка браков обновлена ✅")
+            elif op == "wact":
+                nxt = "ban" if chat["warn_action"] == "mute" else "mute"
+                await db.update_chat_fields(chat_id, warn_action=nxt)
+                await callback.answer(f"Автонаказание за преды: {nxt} ✅")
+            elif op == "winc":
+                await db.update_chat_fields(chat_id, max_warns=min(10, int(chat["max_warns"]) + 1))
+                await callback.answer("Лимит предов увеличен ✅")
+            elif op == "wdec":
+                await db.update_chat_fields(chat_id, max_warns=max(1, int(chat["max_warns"]) - 1))
+                await callback.answer("Лимит предов уменьшен ✅")
+            elif op == "dxp":
+                await state.set_state(AdminInputStates.set_daily_xp)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"🎁 Введите количество <b>опыта (XP)</b> за <code>!награда</code> (сейчас: <b>{chat['daily_xp']}</b>):",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
+            elif op == "dcoins":
+                await state.set_state(AdminInputStates.set_daily_coins)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"💰 Введите количество <b>SV-коинов</b> за <code>!награда</code> (сейчас: <b>{chat['daily_coins']}</b>):",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
+
+        chat = await db.ensure_chat(chat_id)
+        fun_s = "✅ Вкл" if chat["fun_enabled"] else "❌ Выкл"
+        mar_s = "✅ Вкл" if chat["marriages_enabled"] else "❌ Выкл"
+        w_act = "🔇 Мут (24ч)" if chat["warn_action"] == "mute" else "🔨 Бан"
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"🎮 Веселье: {fun_s}", callback_data=f"adm:cfg:{chat_id}:fun"),
+                    InlineKeyboardButton(text=f"💍 Браки: {mar_s}", callback_data=f"adm:cfg:{chat_id}:mar"),
+                ],
+                [
+                    InlineKeyboardButton(text=f"🎁 !награда XP: {chat['daily_xp']}", callback_data=f"adm:cfg:{chat_id}:dxp"),
+                    InlineKeyboardButton(text=f"💰 !награда SV: {chat['daily_coins']}", callback_data=f"adm:cfg:{chat_id}:dcoins"),
+                ],
+                [
+                    InlineKeyboardButton(text="➖ Пред", callback_data=f"adm:cfg:{chat_id}:wdec"),
+                    InlineKeyboardButton(text=f"⚠️ Лимит: {chat['max_warns']}", callback_data=f"adm:cfg:{chat_id}"),
+                    InlineKeyboardButton(text="➕ Пред", callback_data=f"adm:cfg:{chat_id}:winc"),
+                ],
+                [InlineKeyboardButton(text=f"⚖️ За лимит предов: {w_act}", callback_data=f"adm:cfg:{chat_id}:wact")],
+                [InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"⚙️ <b>Настройки бота и экономики</b>\n\n"
+            f"• 🎮 Модуль веселья и питомцев: <b>{fun_s}</b>\n"
+            f"• 💍 Модуль браков: <b>{mar_s}</b>\n"
+            f"• 🎁 Ежедневная <code>!награда</code>: <b>+{chat['daily_xp']} XP</b> и <b>+{chat['daily_coins']} SV</b>\n"
+            f"• ⚠️ Лимит предупреждений: <b>{chat['max_warns']}</b> → <b>{w_act}</b>",
+            kb,
+        )
+        return
+
+    # ----- Бэкап SQLite базы данных -----
+    if section == "backup":
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="schoolvips_backup_", suffix=".db", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            shutil.copy2(db.db_path, tmp_path)
+            doc = FSInputFile(str(tmp_path), filename=f"schoolvips_backup_{int(time.time())}.db")
+            await bot.send_document(
+                chat_id=callback.from_user.id,
+                document=doc,
+                caption=f"💾 Резервная копия базы данных <b>{esc(BOT_DISPLAY_NAME)}</b>.",
+            )
+            await callback.answer("✅ Резервная копия базы отправлена вам в ЛС!", show_alert=True)
+        except TelegramAPIError:
+            await callback.answer(
+                "⚠️ Не удалось отправить файл в ЛС — сначала напишите боту /start в личных сообщениях!",
+                show_alert=True,
+            )
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return
+
+
+async def _safe_edit(callback: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+    try:
+        await callback.answer()
+    except TelegramAPIError:
+        pass
+
+
+# ==============================================================================
+# FSM-обработчики ввода значений владельцем
+# ==============================================================================
+async def _check_fsm_owner(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> tuple[int, dict] | None:
+    data = await state.get_data()
+    chat_id = data.get("adm_chat_id")
+    if not chat_id or not message.from_user:
+        await state.clear()
+        return None
+    if not await is_chat_owner(bot, db, config, int(chat_id), message.from_user.id):
+        await state.clear()
+        return None
+    return int(chat_id), data
+
+
+@router.message(AdminInputStates.find_user)
+async def fsm_find_user(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    q = message.text.strip()
+    uid: int | None = None
+    if q.isdigit():
+        uid = int(q)
+    elif q.startswith("@"):
+        user = await db.find_user_by_username(q)
+        if user:
+            uid = int(user["user_id"])
+    else:
+        user = await db.find_user_by_username(q)
+        if user:
+            uid = int(user["user_id"])
+
+    if uid is None:
+        await message.reply(
+            "❌ Пользователь не найден в базе. Попробуйте указать его числовой Telegram ID или напишите <code>!отмена</code>."
+        )
+        return
+
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(text, reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_user_xp)
+async def fsm_set_user_xp(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    if not message.text.strip().isdigit():
+        await message.reply("❌ Введите целое неотрицательное число (или <code>!отмена</code>).")
+        return
+    uid = int(data["target_uid"])
+    new_xp, new_lvl = await db.set_xp(chat_id, uid, int(message.text.strip()))
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(f"✅ Опыт обновлён: <b>{new_xp} XP</b> (ур. <b>{new_lvl}</b>).\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_user_level)
+async def fsm_set_user_level(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    if not message.text.strip().isdigit() or int(message.text.strip()) < 1:
+        await message.reply("❌ Введите целое число уровня ≥ 1 (или <code>!отмена</code>).")
+        return
+    uid = int(data["target_uid"])
+    lvl = int(message.text.strip())
+    new_xp, new_lvl = await db.set_xp(chat_id, uid, xp_for_level(lvl))
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(f"✅ Установлен <b>{new_lvl} уровень</b> ({new_xp} XP).\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_user_balance)
+async def fsm_set_user_balance(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    if not message.text.strip().isdigit():
+        await message.reply("❌ Введите целое неотрицательное число SV-коинов (или <code>!отмена</code>).")
+        return
+    uid = int(data["target_uid"])
+    bal = await db.set_balance(chat_id, uid, int(message.text.strip()))
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(f"✅ Баланс установлен: <b>{format_coins(bal)}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_marriage_days)
+async def fsm_set_marriage_days(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    if not message.text.strip().isdigit():
+        await message.reply("❌ Введите целое число дней (или <code>!отмена</code>).")
+        return
+    uid = int(data["target_uid"])
+    days = int(message.text.strip())
+    new_ts = int(time.time()) - days * 86400
+    await db.update_marriage_date(chat_id, uid, new_ts)
+    tier = get_marriage_tier(days * 86400)
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(
+        f"✅ Стаж брака установлен на <b>{days} дн.</b> ({tier.emoji} {esc(tier.title)}).\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(AdminInputStates.create_rank)
+async def fsm_create_rank(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    parts = message.text.strip().split(maxsplit=1)
+    if len(parts) < 2 or not parts[0].isdigit():
+        await message.reply("❌ Укажите уровень и название через пробел, например: <code>5 Куратор JB</code>")
+        return
+    lvl = int(parts[0])
+    if not (1 <= lvl <= 99):
+        await message.reply("❌ Уровень должен быть от 1 до 99 (100 — строго Создатель).")
+        return
+    await db.upsert_rank(chat_id, lvl, parts[1].strip()[:40], emoji="⭐️")
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(
+        f"✅ Ранг <b>[{lvl}] {esc(parts[1].strip()[:40])}</b> создан!\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(AdminInputStates.rename_rank)
+async def fsm_rename_rank(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    lvl = int(data["rank_level"])
+    new_name = message.text.strip()[:40]
+    await db.rename_rank(chat_id, lvl, new_name)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Ранг уровня <code>{lvl}</code> переименован в <b>{esc(new_name)}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_welcome)
+async def fsm_set_welcome(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    await db.update_chat_fields(chat_id, welcome_text=message.text.strip()[:3500], welcome_enabled=1)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Новое приветствие сохранено и включено!\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_rules)
+async def fsm_set_rules(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    await db.update_chat_fields(chat_id, rules_text=message.text.strip()[:3500])
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Правила беседы обновлены!\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.add_server)
+async def fsm_add_server(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text or not message.from_user:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if raw.lower().startswith("connect "):
+        raw = raw[8:].strip()
+    parsed = parse_server_address(raw)
+    if not parsed:
+        await message.reply("❌ Некорректный IP:PORT. Пример: <code>46.174.50.100:27015 [JB] SchoolVips</code>")
+        return
+
+    host, port = parsed
+    tokens = raw.split(maxsplit=1)
+    cname = tokens[1].strip() if len(tokens) > 1 else ""
+    await db.add_server(chat_id, host, port, cname, message.from_user.id)
+    st = await query_cs16_server(host, port, timeout=config.a2s_timeout)
+    await state.clear()
+
+    status_line = (
+        f"🟢 Сервер онлайн: <b>{esc(st.info.name)}</b> ({st.info.players_count}/{st.info.max_players})"
+        if (st.online and st.info)
+        else "🔴 Сервер добавлен, но сейчас не ответил на A2S-запрос."
+    )
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Сервер <code>{esc(host)}:{port}</code> сохранён!\n{status_line}\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_daily_xp)
+async def fsm_set_daily_xp(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    if not message.text.strip().isdigit():
+        await message.reply("❌ Введите целое число XP.")
+        return
+    val = int(message.text.strip())
+    await db.update_chat_fields(chat_id, daily_xp=val)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Награда за <code>!награда</code> теперь: <b>+{val} XP</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_daily_coins)
+async def fsm_set_daily_coins(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    if not message.text.strip().isdigit():
+        await message.reply("❌ Введите целое число SV-коинов.")
+        return
+    val = int(message.text.strip())
+    await db.update_chat_fields(chat_id, daily_coins=val)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Бонус валюты за <code>!награда</code> теперь: <b>+{format_coins(val)}</b>.\n\n{text}", reply_markup=kb)

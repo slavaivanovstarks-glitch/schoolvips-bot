@@ -1,0 +1,118 @@
+"""
+SchoolVips | Менеджер — Фирменный Telegram-бот для беседы игрового проекта SchoolVips (CS 1.6).
+
+Точка входа: запуск бота, инициализация БД SQLite, фонового планировщика и polling.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
+
+from config import Config
+from database.db import Database
+from handlers import register_all_routers
+from middlewares.activity import ActivityMiddleware
+from services.scheduler import punishment_expiration_worker
+
+logger = logging.getLogger("schoolvips")
+
+
+def setup_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=sys.stdout,
+    )
+    # Снижаем шум от aiogram event logs
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+
+
+async def configure_bot_profile(bot: Bot, config: Config) -> None:
+    """Настроить описание и приватные команды бота при старте."""
+    try:
+        await bot.set_my_commands(
+            commands=[
+                BotCommand(command="start", description="О боте SchoolVips | Менеджер"),
+                BotCommand(command="admin", description="Главная админ-панель владельца"),
+                BotCommand(command="help", description="Справочник всех команд (!помощь)"),
+            ],
+            scope=BotCommandScopeAllPrivateChats(),
+        )
+    except TelegramAPIError as exc:
+        logger.debug("Не удалось обновить список команд бота: %s", exc)
+
+
+async def main() -> None:
+    config = Config.from_env()
+    setup_logging(config.log_level)
+
+    db = Database(config.database_path)
+    await db.connect()
+    logger.info("База данных подключена: %s", config.database_path)
+
+    bot = Bot(
+        token=config.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher(storage=MemoryStorage())
+
+    # Внедряем зависимости (db и config) во все хендлеры aiogram 3
+    dp["db"] = db
+    dp["config"] = config
+
+    # Регистрируем middleware автоучёта пользователей и активности
+    activity_mw = ActivityMiddleware(db)
+    dp.message.middleware(activity_mw)
+    dp.callback_query.middleware(activity_mw)
+
+    # Подключаем все модули команд
+    register_all_routers(dp)
+
+    await configure_bot_profile(bot, config)
+
+    # Запускаем фоновый планировщик истечения мутов и временных банов
+    scheduler_task = asyncio.create_task(
+        punishment_expiration_worker(bot, db, interval_seconds=30),
+        name="punishment_scheduler",
+    )
+
+    try:
+        me = await bot.get_me()
+        logger.info(
+            "Бот '%s' (@%s, ID=%s) успешно запущен! Ожидание событий...",
+            config.bot_name,
+            me.username,
+            me.id,
+        )
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+    finally:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
+        await bot.session.close()
+        await db.close()
+        logger.info("Бот корректно остановлен.")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

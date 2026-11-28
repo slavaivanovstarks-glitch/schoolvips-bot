@@ -1,0 +1,1237 @@
+"""Асинхронная база данных SQLite (aiosqlite) для SchoolVips | Менеджер."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from utils.constants import (
+    CREATOR_RANK_LEVEL,
+    DEFAULT_DAILY_COINS,
+    DEFAULT_DAILY_XP,
+    DEFAULT_RANKS,
+    DEFAULT_SERVERS,
+    MEMBER_RANK_LEVEL,
+    PERMISSION_KEYS,
+)
+from utils.formatting import calculate_level
+
+_ALLOWED_CHAT_FIELDS = {
+    "title",
+    "owner_id",
+    "welcome_enabled",
+    "welcome_text",
+    "rules_text",
+    "daily_xp",
+    "daily_coins",
+    "chat_xp_amount",
+    "chat_coins_amount",
+    "chat_reward_cooldown",
+    "max_warns",
+    "warn_action",
+    "warn_mute_seconds",
+    "fun_enabled",
+    "marriages_enabled",
+}
+
+_ALLOWED_MEMBER_FIELDS = {
+    "rank_level",
+    "xp",
+    "balance",
+    "reputation",
+    "messages_total",
+    "messages_today",
+    "messages_day_key",
+    "warns_count",
+    "rps_wins",
+    "rps_losses",
+    "last_daily_at",
+    "daily_streak",
+    "last_farm_at",
+    "last_chat_reward_at",
+    "last_rep_given_at",
+    "last_seen_at",
+}
+
+_ALLOWED_PET_FIELDS = {
+    "species_id",
+    "nickname",
+    "level",
+    "xp",
+    "satiety",
+    "last_fed_at",
+    "last_walk_at",
+}
+
+_ALLOWED_TOP_ORDERS = {
+    "xp": "cm.xp DESC, cm.messages_total DESC",
+    "balance": "cm.balance DESC, cm.xp DESC",
+    "messages_total": "cm.messages_total DESC, cm.xp DESC",
+    "messages_today": "cm.messages_today DESC, cm.messages_total DESC",
+    "reputation": "cm.reputation DESC, cm.xp DESC",
+    "rps_wins": "cm.rps_wins DESC, cm.xp DESC",
+}
+
+
+class Database:
+    """Асинхронный менеджер SQLite-базы бота."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self._conn: aiosqlite.Connection | None = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("База данных не инициализирована. Вызовите await db.connect().")
+        return self._conn
+
+    async def connect(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self.db_path))
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA foreign_keys=ON;")
+        await self._create_tables()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def _create_tables(self) -> None:
+        await self.conn.executescript(
+            f"""
+            CREATE TABLE IF NOT EXISTS chats (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                owner_id INTEGER DEFAULT NULL,
+                welcome_enabled INTEGER NOT NULL DEFAULT 1,
+                welcome_text TEXT DEFAULT NULL,
+                rules_text TEXT DEFAULT NULL,
+                daily_xp INTEGER NOT NULL DEFAULT {DEFAULT_DAILY_XP},
+                daily_coins INTEGER NOT NULL DEFAULT {DEFAULT_DAILY_COINS},
+                chat_xp_amount INTEGER NOT NULL DEFAULT 1,
+                chat_coins_amount INTEGER NOT NULL DEFAULT 2,
+                chat_reward_cooldown INTEGER NOT NULL DEFAULT 60,
+                max_warns INTEGER NOT NULL DEFAULT 3,
+                warn_action TEXT NOT NULL DEFAULT 'mute',
+                warn_mute_seconds INTEGER NOT NULL DEFAULT 86400,
+                fun_enabled INTEGER NOT NULL DEFAULT 1,
+                marriages_enabled INTEGER NOT NULL DEFAULT 1,
+                default_servers_seeded INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT DEFAULT NULL,
+                username_display TEXT DEFAULT NULL,
+                first_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                full_name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+
+            CREATE TABLE IF NOT EXISTS chat_members (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                rank_level INTEGER NOT NULL DEFAULT 0,
+                xp INTEGER NOT NULL DEFAULT 0,
+                balance INTEGER NOT NULL DEFAULT 100,
+                reputation INTEGER NOT NULL DEFAULT 0,
+                messages_total INTEGER NOT NULL DEFAULT 0,
+                messages_today INTEGER NOT NULL DEFAULT 0,
+                messages_day_key TEXT NOT NULL DEFAULT '',
+                warns_count INTEGER NOT NULL DEFAULT 0,
+                rps_wins INTEGER NOT NULL DEFAULT 0,
+                rps_losses INTEGER NOT NULL DEFAULT 0,
+                last_daily_at INTEGER NOT NULL DEFAULT 0,
+                daily_streak INTEGER NOT NULL DEFAULT 0,
+                last_farm_at INTEGER NOT NULL DEFAULT 0,
+                last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
+                last_rep_given_at INTEGER NOT NULL DEFAULT 0,
+                joined_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cm_chat_xp ON chat_members(chat_id, xp DESC);
+            CREATE INDEX IF NOT EXISTS idx_cm_chat_bal ON chat_members(chat_id, balance DESC);
+
+            CREATE TABLE IF NOT EXISTS ranks (
+                chat_id INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                emoji TEXT NOT NULL DEFAULT '⭐️',
+                can_delete INTEGER NOT NULL DEFAULT 0,
+                can_mute INTEGER NOT NULL DEFAULT 0,
+                can_warn INTEGER NOT NULL DEFAULT 0,
+                can_kick INTEGER NOT NULL DEFAULT 0,
+                can_ban INTEGER NOT NULL DEFAULT 0,
+                can_set_welcome INTEGER NOT NULL DEFAULT 0,
+                can_set_rules INTEGER NOT NULL DEFAULT 0,
+                can_manage_ranks INTEGER NOT NULL DEFAULT 0,
+                can_pin INTEGER NOT NULL DEFAULT 0,
+                can_notes INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, level)
+            );
+
+            CREATE TABLE IF NOT EXISTS punishments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                moderator_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                duration_seconds INTEGER DEFAULT NULL,
+                expires_at INTEGER DEFAULT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_punishments_active
+                ON punishments(chat_id, action, is_active);
+            CREATE INDEX IF NOT EXISTS idx_punishments_expires
+                ON punishments(is_active, expires_at);
+
+            CREATE TABLE IF NOT EXISTS marriages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user1_id INTEGER NOT NULL,
+                user2_id INTEGER NOT NULL,
+                married_at INTEGER NOT NULL,
+                UNIQUE (chat_id, user1_id),
+                UNIQUE (chat_id, user2_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_marriages_chat ON marriages(chat_id, married_at ASC);
+
+            CREATE TABLE IF NOT EXISTS pets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                species_id TEXT NOT NULL,
+                nickname TEXT NOT NULL,
+                level INTEGER NOT NULL DEFAULT 1,
+                xp INTEGER NOT NULL DEFAULT 0,
+                satiety INTEGER NOT NULL DEFAULT 100,
+                last_fed_at INTEGER NOT NULL DEFAULT 0,
+                last_walk_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE (chat_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pets_chat_lvl ON pets(chat_id, level DESC, xp DESC);
+
+            CREATE TABLE IF NOT EXISTS game_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 27015,
+                custom_name TEXT NOT NULL DEFAULT '',
+                position INTEGER NOT NULL DEFAULT 1,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE (chat_id, host, port)
+            );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                chat_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_by INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, name)
+            );
+            """
+        )
+        # Безопасная миграция для уже существующих БД
+        cur = await self.conn.execute("PRAGMA table_info(chats)")
+        chat_cols = {row["name"] for row in await cur.fetchall()}
+        if "default_servers_seeded" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN default_servers_seeded INTEGER NOT NULL DEFAULT 0"
+            )
+        await self.conn.commit()
+
+    # ==========================================================================
+    # Беседы (chats)
+    # ==========================================================================
+    async def ensure_chat(
+        self, chat_id: int, title: str = "", owner_id: int | None = None
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        cur = await self.conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+        row = await cur.fetchone()
+        if row is None:
+            await self.conn.execute(
+                """
+                INSERT INTO chats (chat_id, title, owner_id, default_servers_seeded, created_at)
+                VALUES (?, ?, ?, 1, ?)
+                """,
+                (chat_id, title or "", owner_id, now),
+            )
+            await self.seed_default_ranks(chat_id)
+            await self.seed_default_servers(chat_id)
+            await self.conn.commit()
+            cur = await self.conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+            row = await cur.fetchone()
+        else:
+            if not row["default_servers_seeded"]:
+                await self.seed_default_servers(chat_id)
+                await self.conn.execute(
+                    "UPDATE chats SET default_servers_seeded = 1 WHERE chat_id = ?",
+                    (chat_id,),
+                )
+                await self.conn.commit()
+            updates: dict[str, Any] = {}
+            if title and title != row["title"]:
+                updates["title"] = title
+            if owner_id is not None and owner_id != row["owner_id"]:
+                updates["owner_id"] = owner_id
+            if updates:
+                await self.update_chat_fields(chat_id, **updates)
+            cur = await self.conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+            row = await cur.fetchone()
+        return dict(row)
+
+    async def seed_default_servers(self, chat_id: int) -> None:
+        """Добавить стандартные серверы проекта SchoolVips (если их ещё нет в списке)."""
+        now = int(time.time())
+        for idx, srv in enumerate(DEFAULT_SERVERS, start=1):
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO game_servers (
+                    chat_id, host, port, custom_name, position, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    chat_id,
+                    srv["host"].strip().lower(),
+                    int(srv["port"]),
+                    srv.get("custom_name", "").strip(),
+                    idx,
+                    now,
+                ),
+            )
+
+    async def get_chat(self, chat_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def update_chat_fields(self, chat_id: int, **kwargs: Any) -> None:
+        valid = {k: v for k, v in kwargs.items() if k in _ALLOWED_CHAT_FIELDS}
+        if not valid:
+            return
+        clauses = ", ".join(f"{col} = ?" for col in valid)
+        values = list(valid.values()) + [chat_id]
+        await self.conn.execute(f"UPDATE chats SET {clauses} WHERE chat_id = ?", values)
+        await self.conn.commit()
+
+    async def list_chats(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM chats ORDER BY created_at ASC")
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_owner_chats(self, user_id: int, global_owner_ids: set[int]) -> list[dict[str, Any]]:
+        if user_id in global_owner_ids:
+            return await self.list_chats()
+        cur = await self.conn.execute(
+            "SELECT * FROM chats WHERE owner_id = ? ORDER BY created_at ASC",
+            (user_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_chat_stats(self, chat_id: int) -> dict[str, int]:
+        stats: dict[str, int] = {}
+        queries = {
+            "members": ("SELECT COUNT(*) FROM chat_members WHERE chat_id = ?", (chat_id,)),
+            "messages": (
+                "SELECT COALESCE(SUM(messages_total), 0) FROM chat_members WHERE chat_id = ?",
+                (chat_id,),
+            ),
+            "marriages": ("SELECT COUNT(*) FROM marriages WHERE chat_id = ?", (chat_id,)),
+            "pets": ("SELECT COUNT(*) FROM pets WHERE chat_id = ?", (chat_id,)),
+            "active_bans": (
+                "SELECT COUNT(*) FROM punishments WHERE chat_id = ? AND action = 'ban' AND is_active = 1",
+                (chat_id,),
+            ),
+            "active_mutes": (
+                "SELECT COUNT(*) FROM punishments WHERE chat_id = ? AND action = 'mute' AND is_active = 1",
+                (chat_id,),
+            ),
+            "servers": ("SELECT COUNT(*) FROM game_servers WHERE chat_id = ?", (chat_id,)),
+            "notes": ("SELECT COUNT(*) FROM notes WHERE chat_id = ?", (chat_id,)),
+        }
+        for key, (sql, params) in queries.items():
+            cur = await self.conn.execute(sql, params)
+            val = await cur.fetchone()
+            stats[key] = int(val[0]) if val else 0
+        return stats
+
+    # ==========================================================================
+    # Пользователи и участники беседы
+    # ==========================================================================
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None,
+        first_name: str,
+        last_name: str | None,
+        full_name: str,
+    ) -> None:
+        now = int(time.time())
+        uname_clean = username.lstrip("@").lower() if username else None
+        uname_display = username.lstrip("@") if username else None
+        await self.conn.execute(
+            """
+            INSERT INTO users (user_id, username, username_display, first_name, last_name, full_name, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                username_display = excluded.username_display,
+                first_name = excluded.first_name,
+                last_name = excluded.last_name,
+                full_name = excluded.full_name,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, uname_clean, uname_display, first_name or "", last_name or "", full_name or "", now),
+        )
+        await self.conn.commit()
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def find_user_by_username(self, username: str) -> dict[str, Any] | None:
+        clean = username.strip().lstrip("@").lower()
+        if not clean:
+            return None
+        cur = await self.conn.execute(
+            "SELECT * FROM users WHERE username = ? ORDER BY updated_at DESC LIMIT 1",
+            (clean,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def ensure_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
+        now = int(time.time())
+        day_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        cur = await self.conn.execute(
+            "SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            await self.conn.execute(
+                """
+                INSERT INTO chat_members (chat_id, user_id, messages_day_key, joined_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (chat_id, user_id, day_key, now, now),
+            )
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+            row = await cur.fetchone()
+        return dict(row)
+
+    async def get_member(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_member_with_user(self, chat_id: int, user_id: int) -> dict[str, Any]:
+        await self.ensure_member(chat_id, user_id)
+        cur = await self.conn.execute(
+            """
+            SELECT cm.*, u.username, u.username_display, u.first_name, u.last_name, u.full_name
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.user_id = ?
+            """,
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row)
+
+    async def list_recent_members(
+        self, chat_id: int, limit: int = 10, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.*, u.username, u.username_display, u.full_name
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ?
+            ORDER BY cm.last_seen_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (chat_id, limit, offset),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def set_member_fields(self, chat_id: int, user_id: int, **kwargs: Any) -> None:
+        valid = {k: v for k, v in kwargs.items() if k in _ALLOWED_MEMBER_FIELDS}
+        if not valid:
+            return
+        await self.ensure_member(chat_id, user_id)
+        clauses = ", ".join(f"{col} = ?" for col in valid)
+        values = list(valid.values()) + [chat_id, user_id]
+        await self.conn.execute(
+            f"UPDATE chat_members SET {clauses} WHERE chat_id = ? AND user_id = ?",
+            values,
+        )
+        await self.conn.commit()
+
+    async def record_message_activity(
+        self, chat_id: int, user_id: int, now_ts: int | None = None
+    ) -> tuple[bool, int, int, bool]:
+        """
+        Учёт сообщения участника и начисление небольшого XP/SV с антиспам-кулдауном.
+        Возвращает: (rewarded, gained_xp, gained_coins, leveled_up).
+        """
+        now = now_ts or int(time.time())
+        day_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        chat = await self.ensure_chat(chat_id)
+        member = await self.ensure_member(chat_id, user_id)
+
+        messages_today = (
+            member["messages_today"] + 1 if member["messages_day_key"] == day_key else 1
+        )
+        messages_total = member["messages_total"] + 1
+
+        cooldown = max(5, int(chat["chat_reward_cooldown"]))
+        rewarded = (now - int(member["last_chat_reward_at"])) >= cooldown
+        gained_xp = int(chat["chat_xp_amount"]) if rewarded else 0
+        gained_coins = int(chat["chat_coins_amount"]) if rewarded else 0
+
+        old_level = calculate_level(member["xp"])[0]
+        new_xp = member["xp"] + gained_xp
+        new_balance = member["balance"] + gained_coins
+        new_level = calculate_level(new_xp)[0]
+        leveled_up = rewarded and new_level > old_level
+
+        await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET messages_total = ?,
+                messages_today = ?,
+                messages_day_key = ?,
+                xp = ?,
+                balance = ?,
+                last_chat_reward_at = ?,
+                last_seen_at = ?
+            WHERE chat_id = ? AND user_id = ?
+            """,
+            (
+                messages_total,
+                messages_today,
+                day_key,
+                new_xp,
+                new_balance,
+                now if rewarded else member["last_chat_reward_at"],
+                now,
+                chat_id,
+                user_id,
+            ),
+        )
+        await self.conn.commit()
+        return rewarded, gained_xp, gained_coins, leveled_up
+
+    async def add_xp(self, chat_id: int, user_id: int, delta: int) -> tuple[int, int, bool]:
+        """Добавить или отнять опыт. Возвращает (new_xp, new_level, leveled_up)."""
+        member = await self.ensure_member(chat_id, user_id)
+        old_level = calculate_level(member["xp"])[0]
+        new_xp = max(0, int(member["xp"]) + int(delta))
+        new_level = calculate_level(new_xp)[0]
+        await self.conn.execute(
+            "UPDATE chat_members SET xp = ? WHERE chat_id = ? AND user_id = ?",
+            (new_xp, chat_id, user_id),
+        )
+        await self.conn.commit()
+        return new_xp, new_level, new_level > old_level
+
+    async def set_xp(self, chat_id: int, user_id: int, new_xp: int) -> tuple[int, int]:
+        await self.ensure_member(chat_id, user_id)
+        safe_xp = max(0, int(new_xp))
+        new_level = calculate_level(safe_xp)[0]
+        await self.conn.execute(
+            "UPDATE chat_members SET xp = ? WHERE chat_id = ? AND user_id = ?",
+            (safe_xp, chat_id, user_id),
+        )
+        await self.conn.commit()
+        return safe_xp, new_level
+
+    async def add_balance(self, chat_id: int, user_id: int, delta: int) -> int:
+        member = await self.ensure_member(chat_id, user_id)
+        new_bal = max(0, int(member["balance"]) + int(delta))
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = ? WHERE chat_id = ? AND user_id = ?",
+            (new_bal, chat_id, user_id),
+        )
+        await self.conn.commit()
+        return new_bal
+
+    async def set_balance(self, chat_id: int, user_id: int, amount: int) -> int:
+        await self.ensure_member(chat_id, user_id)
+        safe_bal = max(0, int(amount))
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = ? WHERE chat_id = ? AND user_id = ?",
+            (safe_bal, chat_id, user_id),
+        )
+        await self.conn.commit()
+        return safe_bal
+
+    async def transfer_balance(
+        self, chat_id: int, from_user_id: int, to_user_id: int, amount: int
+    ) -> bool:
+        """Атомарный перевод SV-коинов между участниками."""
+        if amount <= 0 or from_user_id == to_user_id:
+            return False
+        sender = await self.ensure_member(chat_id, from_user_id)
+        await self.ensure_member(chat_id, to_user_id)
+        if int(sender["balance"]) < amount:
+            return False
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = balance - ? WHERE chat_id = ? AND user_id = ? AND balance >= ?",
+            (amount, chat_id, from_user_id, amount),
+        )
+        cur = await self.conn.execute("SELECT changes()")
+        changed = (await cur.fetchone())[0]
+        if not changed:
+            await self.conn.rollback()
+            return False
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = balance + ? WHERE chat_id = ? AND user_id = ?",
+            (amount, chat_id, to_user_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def add_reputation(
+        self, chat_id: int, target_user_id: int, giver_user_id: int, delta: int = 1, now_ts: int | None = None
+    ) -> int:
+        now = now_ts or int(time.time())
+        target = await self.ensure_member(chat_id, target_user_id)
+        await self.ensure_member(chat_id, giver_user_id)
+        new_rep = int(target["reputation"]) + int(delta)
+        await self.conn.execute(
+            "UPDATE chat_members SET reputation = ? WHERE chat_id = ? AND user_id = ?",
+            (new_rep, chat_id, target_user_id),
+        )
+        await self.conn.execute(
+            "UPDATE chat_members SET last_rep_given_at = ? WHERE chat_id = ? AND user_id = ?",
+            (now, chat_id, giver_user_id),
+        )
+        await self.conn.commit()
+        return new_rep
+
+    async def get_top_members(
+        self, chat_id: int, order_by: str = "xp", limit: int = 10
+    ) -> list[dict[str, Any]]:
+        order_sql = _ALLOWED_TOP_ORDERS.get(order_by, _ALLOWED_TOP_ORDERS["xp"])
+        today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        extra_where = ""
+        params: list[Any] = [chat_id]
+        if order_by == "messages_today":
+            extra_where = "AND cm.messages_day_key = ?"
+            params.append(today_key)
+        params.append(limit)
+        cur = await self.conn.execute(
+            f"""
+            SELECT cm.*, u.username, u.username_display, u.full_name
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? {extra_where}
+            ORDER BY {order_sql}
+            LIMIT ?
+            """,
+            params,
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_random_active_member(
+        self, chat_id: int, exclude_user_id: int | None = None
+    ) -> dict[str, Any] | None:
+        if exclude_user_id is not None:
+            cur = await self.conn.execute(
+                """
+                SELECT cm.*, u.username, u.full_name
+                FROM chat_members cm
+                LEFT JOIN users u ON u.user_id = cm.user_id
+                WHERE cm.chat_id = ? AND cm.user_id != ?
+                ORDER BY RANDOM()
+                LIMIT 1
+                """,
+                (chat_id, exclude_user_id),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT cm.*, u.username, u.full_name
+                FROM chat_members cm
+                LEFT JOIN users u ON u.user_id = cm.user_id
+                WHERE cm.chat_id = ?
+                ORDER BY RANDOM()
+                LIMIT 1
+                """,
+                (chat_id,),
+            )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    # ==========================================================================
+    # Ранги (ranks)
+    # ==========================================================================
+    async def seed_default_ranks(self, chat_id: int) -> None:
+        for r in DEFAULT_RANKS:
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO ranks (
+                    chat_id, level, name, emoji,
+                    can_delete, can_mute, can_warn, can_kick, can_ban,
+                    can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_id,
+                    r["level"],
+                    r["name"],
+                    r["emoji"],
+                    r["can_delete"],
+                    r["can_mute"],
+                    r["can_warn"],
+                    r["can_kick"],
+                    r["can_ban"],
+                    r["can_set_welcome"],
+                    r["can_set_rules"],
+                    r["can_manage_ranks"],
+                    r["can_pin"],
+                    r["can_notes"],
+                ),
+            )
+
+    async def get_ranks(self, chat_id: int, ascending: bool = False) -> list[dict[str, Any]]:
+        order = "ASC" if ascending else "DESC"
+        cur = await self.conn.execute(
+            f"SELECT * FROM ranks WHERE chat_id = ? ORDER BY level {order}",
+            (chat_id,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if not rows:
+            await self.seed_default_ranks(chat_id)
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                f"SELECT * FROM ranks WHERE chat_id = ? ORDER BY level {order}",
+                (chat_id,),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+        return rows
+
+    async def get_rank(self, chat_id: int, level: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM ranks WHERE chat_id = ? AND level = ?",
+            (chat_id, level),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            # Убеждаемся, что стандартные ранги засеяны
+            await self.seed_default_ranks(chat_id)
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT * FROM ranks WHERE chat_id = ? AND level = ?",
+                (chat_id, level),
+            )
+            row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def upsert_rank(
+        self,
+        chat_id: int,
+        level: int,
+        name: str,
+        emoji: str = "⭐️",
+        permissions: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        if level <= MEMBER_RANK_LEVEL or level >= CREATOR_RANK_LEVEL:
+            raise ValueError("Уровень кастомного ранга должен быть от 1 до 99.")
+        perms = {k: int((permissions or {}).get(k, 0)) for k in PERMISSION_KEYS}
+        await self.conn.execute(
+            """
+            INSERT INTO ranks (
+                chat_id, level, name, emoji,
+                can_delete, can_mute, can_warn, can_kick, can_ban,
+                can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, level) DO UPDATE SET
+                name = excluded.name,
+                emoji = excluded.emoji
+            """,
+            (
+                chat_id,
+                level,
+                name.strip(),
+                emoji.strip() or "⭐️",
+                perms["can_delete"],
+                perms["can_mute"],
+                perms["can_warn"],
+                perms["can_kick"],
+                perms["can_ban"],
+                perms["can_set_welcome"],
+                perms["can_set_rules"],
+                perms["can_manage_ranks"],
+                perms["can_pin"],
+                perms["can_notes"],
+            ),
+        )
+        await self.conn.commit()
+        return (await self.get_rank(chat_id, level)) or {}
+
+    async def rename_rank(
+        self, chat_id: int, level: int, new_name: str, new_emoji: str | None = None
+    ) -> bool:
+        rank = await self.get_rank(chat_id, level)
+        if not rank:
+            return False
+        if new_emoji is not None:
+            await self.conn.execute(
+                "UPDATE ranks SET name = ?, emoji = ? WHERE chat_id = ? AND level = ?",
+                (new_name.strip(), new_emoji.strip() or rank["emoji"], chat_id, level),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE ranks SET name = ? WHERE chat_id = ? AND level = ?",
+                (new_name.strip(), chat_id, level),
+            )
+        await self.conn.commit()
+        return True
+
+    async def toggle_rank_permission(self, chat_id: int, level: int, perm_key: str) -> bool | None:
+        if perm_key not in PERMISSION_KEYS or level in (MEMBER_RANK_LEVEL, CREATOR_RANK_LEVEL):
+            return None
+        rank = await self.get_rank(chat_id, level)
+        if not rank:
+            return None
+        new_val = 0 if rank[perm_key] else 1
+        await self.conn.execute(
+            f"UPDATE ranks SET {perm_key} = ? WHERE chat_id = ? AND level = ?",
+            (new_val, chat_id, level),
+        )
+        await self.conn.commit()
+        return bool(new_val)
+
+    async def delete_rank(self, chat_id: int, level: int) -> bool:
+        if level in (MEMBER_RANK_LEVEL, CREATOR_RANK_LEVEL):
+            return False
+        rank = await self.get_rank(chat_id, level)
+        if not rank:
+            return False
+        # Находим ближайший меньший ранг для участников с удаляемым рангом
+        cur = await self.conn.execute(
+            "SELECT MAX(level) FROM ranks WHERE chat_id = ? AND level < ?",
+            (chat_id, level),
+        )
+        fallback_row = await cur.fetchone()
+        fallback_level = int(fallback_row[0]) if (fallback_row and fallback_row[0] is not None) else 0
+        await self.conn.execute(
+            "UPDATE chat_members SET rank_level = ? WHERE chat_id = ? AND rank_level = ?",
+            (fallback_level, chat_id, level),
+        )
+        await self.conn.execute(
+            "DELETE FROM ranks WHERE chat_id = ? AND level = ?",
+            (chat_id, level),
+        )
+        await self.conn.commit()
+        return True
+
+    async def get_staff_members(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.rank_level, u.username_display, u.full_name,
+                   r.name AS rank_name, r.emoji AS rank_emoji
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            LEFT JOIN ranks r ON r.chat_id = cm.chat_id AND r.level = cm.rank_level
+            WHERE cm.chat_id = ? AND cm.rank_level > 0 AND cm.rank_level < ?
+            ORDER BY cm.rank_level DESC, cm.user_id ASC
+            """,
+            (chat_id, CREATOR_RANK_LEVEL),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Наказания (punishments)
+    # ==========================================================================
+    async def add_punishment(
+        self,
+        chat_id: int,
+        user_id: int,
+        moderator_id: int,
+        action: str,
+        reason: str = "",
+        duration_seconds: int | None = None,
+        expires_at: int | None = None,
+        is_active: int = 1,
+    ) -> int:
+        now = int(time.time())
+        if action in ("ban", "mute") and is_active:
+            # Деактивируем старое активное наказание того же типа
+            await self.conn.execute(
+                "UPDATE punishments SET is_active = 0 WHERE chat_id = ? AND user_id = ? AND action = ? AND is_active = 1",
+                (chat_id, user_id, action),
+            )
+        cur = await self.conn.execute(
+            """
+            INSERT INTO punishments (
+                chat_id, user_id, moderator_id, action, reason,
+                duration_seconds, expires_at, is_active, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, user_id, moderator_id, action, reason, duration_seconds, expires_at, is_active, now),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid)
+
+    async def deactivate_punishments(self, chat_id: int, user_id: int, action: str) -> None:
+        await self.conn.execute(
+            "UPDATE punishments SET is_active = 0 WHERE chat_id = ? AND user_id = ? AND action = ? AND is_active = 1",
+            (chat_id, user_id, action),
+        )
+        await self.conn.commit()
+
+    async def get_active_punishments(
+        self, chat_id: int, action: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT p.*, u.full_name AS user_name, u.username_display AS user_username,
+                   m.full_name AS mod_name
+            FROM punishments p
+            LEFT JOIN users u ON u.user_id = p.user_id
+            LEFT JOIN users m ON m.user_id = p.moderator_id
+            WHERE p.chat_id = ? AND p.action = ? AND p.is_active = 1
+            ORDER BY p.created_at DESC
+            LIMIT ?
+            """,
+            (chat_id, action, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_expired_punishments(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        now = now_ts or int(time.time())
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM punishments
+            WHERE is_active = 1 AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (now,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def mark_punishment_inactive(self, punishment_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE punishments SET is_active = 0 WHERE id = ?",
+            (punishment_id,),
+        )
+        await self.conn.commit()
+
+    async def get_user_punishment_history(
+        self, chat_id: int, user_id: int, limit: int = 15
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT p.*, m.full_name AS mod_name
+            FROM punishments p
+            LEFT JOIN users m ON m.user_id = p.moderator_id
+            WHERE p.chat_id = ? AND p.user_id = ?
+            ORDER BY p.created_at DESC
+            LIMIT ?
+            """,
+            (chat_id, user_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Браки (marriages)
+    # ==========================================================================
+    async def get_marriage(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            """
+            SELECT m.*,
+                   u1.full_name AS user1_name, u1.username_display AS user1_username,
+                   u2.full_name AS user2_name, u2.username_display AS user2_username
+            FROM marriages m
+            LEFT JOIN users u1 ON u1.user_id = m.user1_id
+            LEFT JOIN users u2 ON u2.user_id = m.user2_id
+            WHERE m.chat_id = ? AND (m.user1_id = ? OR m.user2_id = ?)
+            LIMIT 1
+            """,
+            (chat_id, user_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def create_marriage(
+        self, chat_id: int, user_a: int, user_b: int, married_at: int | None = None
+    ) -> dict[str, Any] | None:
+        if user_a == user_b:
+            return None
+        if await self.get_marriage(chat_id, user_a) or await self.get_marriage(chat_id, user_b):
+            return None
+        u1, u2 = (user_a, user_b) if user_a < user_b else (user_b, user_a)
+        ts = married_at or int(time.time())
+        try:
+            await self.conn.execute(
+                "INSERT INTO marriages (chat_id, user1_id, user2_id, married_at) VALUES (?, ?, ?, ?)",
+                (chat_id, u1, u2, ts),
+            )
+            await self.conn.commit()
+        except aiosqlite.IntegrityError:
+            return None
+        return await self.get_marriage(chat_id, u1)
+
+    async def delete_marriage(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM marriages WHERE chat_id = ? AND (user1_id = ? OR user2_id = ?)",
+            (chat_id, user_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def update_marriage_date(self, chat_id: int, user_id: int, new_married_at: int) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE marriages SET married_at = ? WHERE chat_id = ? AND (user1_id = ? OR user2_id = ?)",
+            (int(new_married_at), chat_id, user_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def list_marriages(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT m.*,
+                   u1.full_name AS user1_name, u1.username_display AS user1_username,
+                   u2.full_name AS user2_name, u2.username_display AS user2_username
+            FROM marriages m
+            LEFT JOIN users u1 ON u1.user_id = m.user1_id
+            LEFT JOIN users u2 ON u2.user_id = m.user2_id
+            WHERE m.chat_id = ?
+            ORDER BY m.married_at ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Питомцы (pets)
+    # ==========================================================================
+    async def get_pet(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM pets WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def create_or_replace_pet(
+        self, chat_id: int, user_id: int, species_id: str, nickname: str, level: int = 1
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO pets (chat_id, user_id, species_id, nickname, level, xp, satiety, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, 100, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                species_id = excluded.species_id,
+                nickname = excluded.nickname,
+                level = excluded.level,
+                xp = 0,
+                satiety = 100,
+                last_fed_at = 0,
+                last_walk_at = 0,
+                created_at = excluded.created_at
+            """,
+            (chat_id, user_id, species_id, nickname.strip(), max(1, int(level)), now),
+        )
+        await self.conn.commit()
+        return (await self.get_pet(chat_id, user_id)) or {}
+
+    async def update_pet(self, chat_id: int, user_id: int, **kwargs: Any) -> None:
+        valid = {k: v for k, v in kwargs.items() if k in _ALLOWED_PET_FIELDS}
+        if not valid:
+            return
+        clauses = ", ".join(f"{col} = ?" for col in valid)
+        values = list(valid.values()) + [chat_id, user_id]
+        await self.conn.execute(
+            f"UPDATE pets SET {clauses} WHERE chat_id = ? AND user_id = ?",
+            values,
+        )
+        await self.conn.commit()
+
+    async def delete_pet(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM pets WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_top_pets(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT p.*, u.full_name AS owner_name
+            FROM pets p
+            LEFT JOIN users u ON u.user_id = p.user_id
+            WHERE p.chat_id = ?
+            ORDER BY p.level DESC, p.xp DESC, p.created_at ASC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Игровые серверы CS 1.6 (game_servers)
+    # ==========================================================================
+    async def add_server(
+        self, chat_id: int, host: str, port: int, custom_name: str, added_by: int
+    ) -> tuple[dict[str, Any], bool]:
+        now = int(time.time())
+        clean_host = host.strip().lower()
+        cur = await self.conn.execute(
+            "SELECT * FROM game_servers WHERE chat_id = ? AND host = ? AND port = ?",
+            (chat_id, clean_host, port),
+        )
+        existing = await cur.fetchone()
+        if existing is not None:
+            if custom_name.strip():
+                await self.conn.execute(
+                    "UPDATE game_servers SET custom_name = ? WHERE id = ?",
+                    (custom_name.strip(), existing["id"]),
+                )
+                await self.conn.commit()
+                cur = await self.conn.execute(
+                    "SELECT * FROM game_servers WHERE id = ?", (existing["id"],)
+                )
+                existing = await cur.fetchone()
+            return dict(existing), False
+
+        cur_pos = await self.conn.execute(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM game_servers WHERE chat_id = ?",
+            (chat_id,),
+        )
+        pos = int((await cur_pos.fetchone())[0])
+        cur_ins = await self.conn.execute(
+            """
+            INSERT INTO game_servers (chat_id, host, port, custom_name, position, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, clean_host, int(port), custom_name.strip(), pos, added_by, now),
+        )
+        await self.conn.commit()
+        cur_new = await self.conn.execute(
+            "SELECT * FROM game_servers WHERE id = ?", (cur_ins.lastrowid,)
+        )
+        return dict(await cur_new.fetchone()), True
+
+    async def list_servers(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM game_servers WHERE chat_id = ? ORDER BY position ASC, id ASC",
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_server(self, chat_id: int, server_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM game_servers WHERE chat_id = ? AND id = ?",
+            (chat_id, server_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_server_by_query(self, chat_id: int, query: str) -> dict[str, Any] | None:
+        servers = await self.list_servers(chat_id)
+        if not servers:
+            return None
+        q = query.strip().lower()
+        if q.isdigit():
+            idx = int(q)
+            if 1 <= idx <= len(servers):
+                return servers[idx - 1]
+            for s in servers:
+                if s["id"] == idx:
+                    return s
+        for s in servers:
+            addr = f"{s['host']}:{s['port']}"
+            if q in (addr, s["host"], s["custom_name"].lower()):
+                return s
+        return None
+
+    async def update_server_name(self, chat_id: int, server_id: int, custom_name: str) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE game_servers SET custom_name = ? WHERE chat_id = ? AND id = ?",
+            (custom_name.strip(), chat_id, server_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def remove_server(self, chat_id: int, server_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM game_servers WHERE chat_id = ? AND id = ?",
+            (chat_id, server_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    # ==========================================================================
+    # Заметки (notes)
+    # ==========================================================================
+    async def upsert_note(self, chat_id: int, name: str, content: str, created_by: int) -> None:
+        now = int(time.time())
+        clean_name = name.strip().lower().lstrip("!")
+        await self.conn.execute(
+            """
+            INSERT INTO notes (chat_id, name, content, created_by, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, name) DO UPDATE SET
+                content = excluded.content,
+                created_by = excluded.created_by,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, clean_name, content.strip(), created_by, now),
+        )
+        await self.conn.commit()
+
+    async def get_note(self, chat_id: int, name: str) -> dict[str, Any] | None:
+        clean_name = name.strip().lower().lstrip("!")
+        cur = await self.conn.execute(
+            "SELECT * FROM notes WHERE chat_id = ? AND name = ?",
+            (chat_id, clean_name),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_notes(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM notes WHERE chat_id = ? ORDER BY name ASC",
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_note(self, chat_id: int, name: str) -> bool:
+        clean_name = name.strip().lower().lstrip("!")
+        cur = await self.conn.execute(
+            "DELETE FROM notes WHERE chat_id = ? AND name = ?",
+            (chat_id, clean_name),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
