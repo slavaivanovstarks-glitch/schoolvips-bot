@@ -40,6 +40,7 @@ _ALLOWED_CHAT_FIELDS = {
 
 _ALLOWED_MEMBER_FIELDS = {
     "rank_level",
+    "nickname",
     "xp",
     "balance",
     "reputation",
@@ -142,6 +143,7 @@ class Database:
                 chat_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
                 rank_level INTEGER NOT NULL DEFAULT 0,
+                nickname TEXT DEFAULT NULL,
                 xp INTEGER NOT NULL DEFAULT 0,
                 balance INTEGER NOT NULL DEFAULT 100,
                 reputation INTEGER NOT NULL DEFAULT 0,
@@ -253,6 +255,12 @@ class Database:
         if "default_servers_seeded" not in chat_cols:
             await self.conn.execute(
                 "ALTER TABLE chats ADD COLUMN default_servers_seeded INTEGER NOT NULL DEFAULT 0"
+            )
+        cur_cm = await self.conn.execute("PRAGMA table_info(chat_members)")
+        cm_cols = {row["name"] for row in await cur_cm.fetchall()}
+        if "nickname" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN nickname TEXT DEFAULT NULL"
             )
         await self.conn.commit()
 
@@ -1235,3 +1243,38 @@ class Database:
         )
         await self.conn.commit()
         return cur.rowcount > 0
+
+    # ==========================================================================
+    # Никнеймы участников беседы (+ник, -ник, !ник, !ники)
+    # ==========================================================================
+    async def set_nickname(self, chat_id: int, user_id: int, nickname: str | None) -> None:
+        await self.ensure_member(chat_id, user_id)
+        val = nickname.strip() if nickname and nickname.strip() else None
+        await self.conn.execute(
+            "UPDATE chat_members SET nickname = ? WHERE chat_id = ? AND user_id = ?",
+            (val, chat_id, user_id),
+        )
+        await self.conn.commit()
+
+    async def get_nickname(self, chat_id: int, user_id: int) -> str | None:
+        cur = await self.conn.execute(
+            "SELECT nickname FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        if not row or not row["nickname"]:
+            return None
+        return str(row["nickname"])
+
+    async def list_nicknames(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.nickname, u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.nickname IS NOT NULL AND TRIM(cm.nickname) != ''
+            ORDER BY LOWER(cm.nickname) ASC, cm.user_id ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]

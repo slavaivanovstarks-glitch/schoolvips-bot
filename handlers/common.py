@@ -14,6 +14,7 @@ from config import Config
 from database.db import Database
 from services.permissions import get_effective_rank, has_permission
 from services.target_resolver import resolve_target_user
+from services.weather import fetch_weather
 from utils.command_filter import PrefixCommand
 from utils.constants import (
     BOT_DISPLAY_NAME,
@@ -45,6 +46,9 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!приветствие</code> — показать приветствие беседы\n"
         "• <code>!правила</code> — правила беседы SchoolVips\n"
         "• <code>!профиль</code> / <code>!кто я</code> — ваша карточка участника\n"
+        "• <code>+ник &lt;никнейм&gt;</code> / <code>-ник</code> — установить / удалить свой ник\n"
+        "• <code>!ник</code> (ответом, <code>@user</code> или <code>ID</code>) • <code>!ники</code> — список ников\n"
+        "• <code>!погода &lt;город&gt;</code> — текущая погода в городе\n"
         "• <code>!топ</code> — рейтинги (опыт, богачи, актив, репутация, КНБ)\n"
         "• <code>!заметки</code> — список сохранённых заметок (вызов через <code>!имя</code>)\n"
         "• Ответ <code>+</code> или <code>спасибо</code> на сообщение — выдать +1 репутацию\n"
@@ -254,9 +258,12 @@ async def cmd_profile(
     else:
         pet_line = "🐾 Питомец: <i>нет</i>"
 
+    nick_line = f"🏷 Ник: <b>{esc(m['nickname'])}</b>\n" if m.get("nickname") else ""
+
     await message.reply(
         f"🪪 <b>Профиль участника SchoolVips</b>\n\n"
         f"👤 Имя: {user_mention(uid, m['full_name'] or uname)} (<code>{uid}</code>)\n"
+        f"{nick_line}"
         f"🎖 Ранг: {esc(rank['emoji'])} <b>{esc(rank['name'])}</b>\n"
         f"⭐ Уровень: <b>{level}</b> • Опыт: <b>{m['xp']} XP</b>\n"
         f"<code>[{xp_bar}]</code> {cur_xp}/{need_xp} XP\n"
@@ -593,6 +600,203 @@ async def cmd_delete_note(
         await message.reply(f"❌ Заметка <code>!{esc(name)}</code> не найдена.")
         return
     await message.reply(f"🗑 Заметка <code>!{esc(name)}</code> удалена.")
+
+
+# ==============================================================================
+# Система ников (+ник, -ник, !ник, !ники) и погода (!погода)
+# ==============================================================================
+NICKS_PER_PAGE = 15
+
+
+def _build_nicks_list_view(
+    nicks: list[dict], chat_id: int, page: int = 0
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    total = len(nicks)
+    if total == 0:
+        return (
+            "🏷 В беседе пока никто не установил себе ник.\n"
+            "Установить свой ник: <code>+ник ВашНик</code>"
+        ), None
+
+    total_pages = max(1, (total + NICKS_PER_PAGE - 1) // NICKS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    chunk = nicks[page * NICKS_PER_PAGE : (page + 1) * NICKS_PER_PAGE]
+
+    lines = [f"🏷 <b>Список ников участников ({total}):</b>\n"]
+    start_num = page * NICKS_PER_PAGE + 1
+    for idx, row in enumerate(chunk, start=start_num):
+        uid = int(row["user_id"])
+        uname = row["full_name"] or f"ID {uid}"
+        lines.append(f"{idx}. <b>{esc(row['nickname'])}</b> — {user_mention(uid, uname)}")
+
+    if total_pages <= 1:
+        return "\n".join(lines), None
+
+    lines.append(f"\n<i>Страница {page + 1} из {total_pages}</i>")
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"nicks:{chat_id}:{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"nicks:{chat_id}:{page + 1}"))
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=[nav])
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand(
+        "установить ник",
+        exact_prefix_forms=("+ник", "!+ник"),
+    ),
+)
+async def cmd_set_nickname(message: Message, cmd_args: str, db: Database) -> None:
+    """Установить свой ник в беседе (+ник <название ника>)."""
+    if not message.from_user:
+        return
+
+    raw_nick = cmd_args.strip().strip("\"'«»").strip()
+    if not raw_nick:
+        await message.reply(
+            "🏷 Укажите желаемый ник после команды!\n"
+            "<b>Пример:</b> <code>+ник Саймон</code>\n"
+            "Удалить ник: <code>-ник</code>"
+        )
+        return
+
+    if "\n" in raw_nick or "\r" in raw_nick:
+        await message.reply("❌ Ник должен быть в одну строку.")
+        return
+
+    if len(raw_nick) > 32:
+        await message.reply("❌ Слишком длинный ник (максимум 32 символа).")
+        return
+
+    await db.set_nickname(message.chat.id, message.from_user.id, raw_nick)
+    await message.reply(
+        f"✅ {user_mention(message.from_user.id, message.from_user.full_name)}, "
+        f"ваш новый ник установлен: <b>{esc(raw_nick)}</b>!"
+    )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand(
+        "удалить ник",
+        exact_prefix_forms=("-ник", "!-ник"),
+    ),
+)
+async def cmd_delete_nickname(message: Message, db: Database) -> None:
+    """Удалить свой ник (-ник)."""
+    if not message.from_user:
+        return
+    current = await db.get_nickname(message.chat.id, message.from_user.id)
+    if not current:
+        await message.reply("ℹ️ У вас и так не установлен ник.")
+        return
+    await db.set_nickname(message.chat.id, message.from_user.id, None)
+    await message.reply("🗑 Ваш ник удалён.")
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("ники", "список ников"),
+)
+async def cmd_nicknames_list(message: Message, db: Database) -> None:
+    """Показать список всех установленных ников беседы (!ники)."""
+    nicks = await db.list_nicknames(message.chat.id)
+    text, kb = _build_nicks_list_view(nicks, message.chat.id, page=0)
+    await message.reply(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("nicks:"))
+async def cb_nicknames_list(callback: CallbackQuery, db: Database) -> None:
+    if not callback.data or not callback.message:
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+    chat_id, page = int(parts[1]), int(parts[2])
+    nicks = await db.list_nicknames(chat_id)
+    text, kb = _build_nicks_list_view(nicks, chat_id, page=page)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("ник"),
+)
+async def cmd_get_nickname(message: Message, cmd_args: str, bot: Bot, db: Database) -> None:
+    """Показать ник участника (ответом, по @username, @ID или ID) или свой собственный (!ник)."""
+    if not message.from_user:
+        return
+
+    target, _ = await resolve_target_user(message, cmd_args, db, bot)
+    if not target and cmd_args.strip():
+        await message.reply(
+            "❌ Пользователь не найден. Ответьте на его сообщение командой <code>!ник</code>, "
+            "либо укажите <code>@username</code> или числовой <code>ID</code>."
+        )
+        return
+
+    uid = target.user_id if target else message.from_user.id
+    uname = target.full_name if target else message.from_user.full_name
+    nick = await db.get_nickname(message.chat.id, uid)
+
+    if nick:
+        await message.reply(
+            f"🏷 Ник пользователя {user_mention(uid, uname)}: <b>{esc(nick)}</b>"
+        )
+    else:
+        hint = "\nУстановить ник: <code>+ник ВашНик</code>" if uid == message.from_user.id else ""
+        await message.reply(
+            f"ℹ️ У пользователя {user_mention(uid, uname)} пока не установлен ник.{hint}"
+        )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("погода", "weather"),
+)
+async def cmd_weather(message: Message, cmd_args: str) -> None:
+    """!погода <название города> — текущая погода в городе с указанием страны."""
+    city = cmd_args.strip().strip("\"'«»").strip()
+    if not city:
+        await message.reply(
+            "🌤 Укажите название города!\n"
+            "<b>Примеры:</b> <code>!погода Москва</code> • <code>!погода Екатеринбург</code>"
+        )
+        return
+
+    wait_msg = await message.reply(f"🔍 Узнаю погоду в городе <b>{esc(city)}</b>...")
+    wx, err = await fetch_weather(city)
+    if err or wx is None:
+        try:
+            await wait_msg.edit_text(f"❌ {esc(err or 'Не удалось получить погоду.')}")
+        except TelegramBadRequest:
+            await message.reply(f"❌ {esc(err or 'Не удалось получить погоду.')}")
+        return
+
+    region_part = f", {esc(wx.region)}" if (wx.region and wx.region.lower() != wx.city.lower()) else ""
+    temp_sign = "+" if wx.temperature > 0 else ""
+    feels_sign = "+" if wx.feels_like > 0 else ""
+
+    text = (
+        f"{wx.emoji} <b>Погода: {esc(wx.city)}</b>{region_part}\n"
+        f"🌍 Страна: <b>{esc(wx.country)}</b>\n\n"
+        f"🌡 Температура: <b>{temp_sign}{wx.temperature:.1f}°C</b> "
+        f"(ощущается как <b>{feels_sign}{wx.feels_like:.1f}°C</b>)\n"
+        f"☁️ Состояние: <b>{esc(wx.description)}</b>\n"
+        f"💧 Влажность: <b>{wx.humidity}%</b>\n"
+        f"💨 Ветер: <b>{wx.wind_speed:.1f} м/с</b>\n"
+        f"🧭 Давление: <b>{wx.pressure_mmhg} мм рт. ст.</b>"
+    )
+    try:
+        await wait_msg.edit_text(text)
+    except TelegramBadRequest:
+        await message.reply(text)
 
 
 @router.message(

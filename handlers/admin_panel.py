@@ -64,6 +64,7 @@ class AdminInputStates(StatesGroup):
     add_server = State()
     set_daily_xp = State()
     set_daily_coins = State()
+    restore_db = State()
 
 
 def _cancel_kb(chat_id: int, back_cb: str | None = None) -> InlineKeyboardMarkup:
@@ -121,6 +122,9 @@ async def _render_home(db: Database, chat_id: int) -> tuple[str, InlineKeyboardM
             ],
             [
                 InlineKeyboardButton(text="💾 Бэкап БД", callback_data=f"adm:backup:{chat_id}"),
+                InlineKeyboardButton(text="📥 Восстановить БД", callback_data=f"adm:restore:{chat_id}"),
+            ],
+            [
                 InlineKeyboardButton(text="✖️ Закрыть", callback_data=f"adm:close:{chat_id}"),
             ],
         ]
@@ -268,10 +272,21 @@ async def cmd_open_admin_panel_dm(
     await state.clear()
     chats = await db.get_owner_chats(message.from_user.id, config.owner_ids)
     if not chats:
+        rows_empty = []
+        if message.from_user.id in config.owner_ids:
+            rows_empty.append([
+                InlineKeyboardButton(
+                    text="📥 Восстановить БД из бэкапа (.db)",
+                    callback_data="adm:restore:0",
+                )
+            ])
         await message.reply(
             "👑 У вас пока нет привязанных бесед, где вы являетесь владельцем.\n\n"
             "Добавьте бота в беседу проекта <b>SchoolVips</b>, выдайте ему права администратора "
-            "и напишите там любое сообщение (или <code>!панель</code>)."
+            "и напишите там любое сообщение (или <code>!панель</code>).\n\n"
+            "<i>Если вы только что обновили бота на хостинге и хотите вернуть прежнюю базу — "
+            "нажмите кнопку ниже и отправьте файл бэкапа.</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_empty) if rows_empty else None,
         )
         return
 
@@ -1095,6 +1110,8 @@ async def cb_admin_panel(
     if section == "backup":
         tmp_path: Path | None = None
         try:
+            # Сбрасываем WAL-журнал в основной файл БД, чтобы бэкап был 100% актуальным
+            await db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             with tempfile.NamedTemporaryFile(prefix="schoolvips_backup_", suffix=".db", delete=False) as tf:
                 tmp_path = Path(tf.name)
             shutil.copy2(db.db_path, tmp_path)
@@ -1116,6 +1133,28 @@ async def cb_admin_panel(
                     tmp_path.unlink()
                 except OSError:
                     pass
+        return
+
+    # ----- Восстановление SQLite базы данных из бэкапа -----
+    if section == "restore":
+        await state.set_state(AdminInputStates.restore_db)
+        await state.update_data(adm_chat_id=chat_id)
+        cancel_markup = (
+            _cancel_kb(chat_id, f"adm:home:{chat_id}")
+            if chat_id != 0
+            else InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="adm:close:0")]]
+            )
+        )
+        await _safe_edit(
+            callback,
+            "📥 <b>Восстановление базы данных из бэкапа</b>\n\n"
+            "Отправьте сюда файл резервной копии (<code>schoolvips_backup_....db</code>), "
+            "ранее сохранённый через кнопку <b>💾 Бэкап БД</b>.\n\n"
+            "⚠️ <i>Текущая база будет заменена загруженной, а новые таблицы/колонки добавятся автоматически.</i>\n"
+            "Для отмены нажмите кнопку ниже или напишите <code>!отмена</code>.",
+            cancel_markup,
+        )
         return
 
 
@@ -1394,3 +1433,77 @@ async def fsm_set_daily_coins(
     await state.clear()
     text, kb = await _render_home(db, chat_id)
     await message.reply(f"✅ Бонус валюты за <code>!награда</code> теперь: <b>+{format_coins(val)}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.restore_db)
+async def fsm_restore_db(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    """Принять файл .db от владельца и безопасно восстановить SQLite-базу с автомиграцией."""
+    if not message.from_user:
+        await state.clear()
+        return
+    data = await state.get_data()
+    chat_id = int(data.get("adm_chat_id", 0))
+
+    # Проверяем права владельца (для chat_id == 0 — глобальный OWNER_IDS)
+    allowed = (
+        message.from_user.id in config.owner_ids
+        if chat_id == 0
+        else await is_chat_owner(bot, db, config, chat_id, message.from_user.id)
+    )
+    if not allowed:
+        await state.clear()
+        return
+
+    if not message.document:
+        await message.reply(
+            "❌ Пожалуйста, отправьте именно <b>файл</b> базы данных (<code>.db</code>) "
+            "или напишите <code>!отмена</code>."
+        )
+        return
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="schoolvips_restore_", suffix=".db", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        await bot.download(message.document, destination=tmp_path)
+
+        # Проверяем сигнатуру файла SQLite 3
+        with open(tmp_path, "rb") as f:
+            header = f.read(16)
+        if header != b"SQLite format 3\x00":
+            await message.reply(
+                "❌ Этот файл не является базой данных SQLite! Отправьте правильный файл <code>.db</code>."
+            )
+            return
+
+        await db.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db.db_path) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+        shutil.copy2(tmp_path, db.db_path)
+        await db.connect()  # Автоматически применит все миграции (например, колонку nickname!)
+        await state.clear()
+
+        await message.reply(
+            "✅ <b>База данных успешно восстановлена!</b>\n"
+            "Все участники, опыт, баланс, ранги, браки, питомцы и серверы на месте.\n\n"
+            "Открыть панель: <code>/admin</code> или <code>!панель</code>"
+        )
+    except Exception as exc:
+        try:
+            await db.connect()
+        except Exception:
+            pass
+        await message.reply(f"❌ Ошибка при восстановлении базы: <code>{esc(str(exc))}</code>")
+    finally:
+        if tmp_path and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass

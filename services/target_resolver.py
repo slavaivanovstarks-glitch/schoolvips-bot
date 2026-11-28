@@ -58,10 +58,20 @@ async def resolve_target_user(
                     after = full_text[entity.offset + mention_len:].strip()
                     return TargetUser(user_id=u.id, full_name=u.full_name, username=u.username), after
 
-    # 3. Первый токен: @username или user_id
+    # 3. Первый токен: @username, @ID, "@ ID" или числовой user_id
     parts = stripped.split(maxsplit=1)
     first = parts[0]
     rest = parts[1].strip() if len(parts) > 1 else ""
+
+    # Поддержка формата "@ 123456789" (пробел после @)
+    if first == "@" and rest:
+        sub_parts = rest.split(maxsplit=1)
+        first = "@" + sub_parts[0].lstrip("@")
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+
+    # Поддержка формата "@123456789" (если пользователь написал @ перед числовым ID)
+    if first.startswith("@") and first[1:].isdigit() and len(first) >= 5:
+        first = first[1:]
 
     if first.startswith("@") and len(first) > 1:
         user_row = await db.find_user_by_username(first)
@@ -76,7 +86,7 @@ async def resolve_target_user(
             )
         return None, stripped
 
-    if first.isdigit() and len(first) >= 5:
+    if first.isdigit() and len(first) >= 4:
         uid = int(first)
         user_row = await db.get_user(uid)
         if user_row:
