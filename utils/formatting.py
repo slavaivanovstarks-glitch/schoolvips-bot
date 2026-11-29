@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import html
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from utils.constants import XP_PER_LEVEL
+
+# Московское время (МСК, UTC+3) для всех отображаемых дат, мутов, банов и истории
+MSK_TZ = timezone(timedelta(hours=3))
 
 
 def esc(text: str | None) -> str:
@@ -53,15 +56,15 @@ def format_coins(amount: int) -> str:
 
 
 def format_date(ts: int) -> str:
-    """Форматировать Unix timestamp в дату ДД.ММ.ГГГГ."""
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    """Форматировать Unix timestamp в дату ДД.ММ.ГГГГ (МСК)."""
+    dt = datetime.fromtimestamp(ts, tz=MSK_TZ)
     return dt.strftime("%d.%m.%Y")
 
 
 def format_datetime(ts: int) -> str:
-    """Форматировать Unix timestamp в ДД.ММ.ГГГГ ЧЧ:ММ UTC."""
-    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-    return dt.strftime("%d.%m.%Y %H:%M UTC")
+    """Форматировать Unix timestamp в ДД.ММ.ГГГГ ЧЧ:ММ МСК."""
+    dt = datetime.fromtimestamp(ts, tz=MSK_TZ)
+    return dt.strftime("%d.%m.%Y %H:%M МСК")
 
 
 def format_duration_ru(seconds: int, compact: bool = False) -> str:

@@ -18,7 +18,7 @@ from utils.constants import (
     MEMBER_RANK_LEVEL,
     PERMISSION_KEYS,
 )
-from utils.formatting import calculate_level
+from utils.formatting import MSK_TZ, calculate_level
 
 _ALLOWED_CHAT_FIELDS = {
     "title",
@@ -471,7 +471,7 @@ class Database:
 
     async def ensure_member(self, chat_id: int, user_id: int) -> dict[str, Any]:
         now = int(time.time())
-        day_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        day_key = datetime.fromtimestamp(now, tz=MSK_TZ).strftime("%Y-%m-%d")
         cur = await self.conn.execute(
             "SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (chat_id, user_id),
@@ -552,7 +552,7 @@ class Database:
         Возвращает: (rewarded, gained_xp, gained_coins, leveled_up).
         """
         now = now_ts or int(time.time())
-        day_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        day_key = datetime.fromtimestamp(now, tz=MSK_TZ).strftime("%Y-%m-%d")
         chat = await self.ensure_chat(chat_id)
         member = await self.ensure_member(chat_id, user_id)
 
@@ -691,7 +691,7 @@ class Database:
         self, chat_id: int, order_by: str = "xp", limit: int = 10
     ) -> list[dict[str, Any]]:
         order_sql = _ALLOWED_TOP_ORDERS.get(order_by, _ALLOWED_TOP_ORDERS["xp"])
-        today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_key = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
         extra_where = ""
         params: list[Any] = [chat_id]
         if order_by == "messages_today":

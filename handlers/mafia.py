@@ -254,21 +254,43 @@ async def _lock_chat(bot: Bot, game: MafiaGame) -> None:
     try:
         if game.saved_permissions is None:
             chat = await bot.get_chat(game.chat_id)
-            game.saved_permissions = chat.permissions or _DEFAULT_UNLOCK_PERMISSIONS
-        await bot.set_chat_permissions(chat_id=game.chat_id, permissions=_NIGHT_LOCK_PERMISSIONS)
+            if chat.permissions is not None and chat.permissions.can_send_messages is True:
+                game.saved_permissions = chat.permissions
+            else:
+                game.saved_permissions = _DEFAULT_UNLOCK_PERMISSIONS
+        await bot.set_chat_permissions(
+            chat_id=game.chat_id,
+            permissions=_NIGHT_LOCK_PERMISSIONS,
+            use_independent_chat_permissions=True,
+        )
         game.chat_locked = True
     except TelegramAPIError as exc:
-        logger.debug("Не удалось закрыть права чата %s на ночь Мафии: %s", game.chat_id, exc)
+        logger.warning("Не удалось закрыть права чата %s на ночь Мафии: %s", game.chat_id, exc)
 
 
-async def _unlock_chat(bot: Bot, game: MafiaGame) -> None:
-    if not game.chat_locked:
+async def _unlock_chat(bot: Bot, game: MafiaGame, force: bool = False) -> None:
+    if not game.chat_locked and not force:
         return
     perms = game.saved_permissions or _DEFAULT_UNLOCK_PERMISSIONS
+    # Гарантируем, что право отправки сообщений обязательно включено при разблокировке!
+    if perms.can_send_messages is not True:
+        perms = _DEFAULT_UNLOCK_PERMISSIONS
     try:
-        await bot.set_chat_permissions(chat_id=game.chat_id, permissions=perms)
+        await bot.set_chat_permissions(
+            chat_id=game.chat_id,
+            permissions=perms,
+            use_independent_chat_permissions=True,
+        )
     except TelegramAPIError as exc:
-        logger.debug("Не удалось восстановить права чата %s после Мафии: %s", game.chat_id, exc)
+        logger.warning("Повторная разблокировка чата %s со стандартными правами: %s", game.chat_id, exc)
+        try:
+            await bot.set_chat_permissions(
+                chat_id=game.chat_id,
+                permissions=_DEFAULT_UNLOCK_PERMISSIONS,
+                use_independent_chat_permissions=True,
+            )
+        except TelegramAPIError as exc2:
+            logger.error("Не удалось разблокировать чат %s после Мафии: %s", game.chat_id, exc2)
     finally:
         game.chat_locked = False
 
@@ -559,7 +581,7 @@ async def _resolve_night(bot: Bot, game: MafiaGame) -> str:
 async def _announce_victory(bot: Bot, db: Database, game: MafiaGame, winner_team: str) -> None:
     """Огласить победителей, раскрыть все роли и начислить награды SV + XP."""
     game.phase = "finished"
-    await _unlock_chat(bot, game)
+    await _unlock_chat(bot, game, force=True)
 
     headers = {
         "town": "🏆 <b>ПОБЕДА МИРНЫХ ЖИТЕЛЕЙ!</b>\nГород очищен от преступников!",
@@ -749,7 +771,7 @@ async def _run_mafia_lifecycle(bot: Bot, db: Database, game: MafiaGame) -> None:
             # --- 🌅 УТРО И РАЗБЛОКИРОВКА ЧАТА ---
             morning_summary = await _resolve_night(bot, game)
             game.phase = "day"
-            await _unlock_chat(bot, game)
+            await _unlock_chat(bot, game, force=True)
             await bot.send_message(chat_id=game.chat_id, text=morning_summary)
 
             winner = check_mafia_victory(game.players)
@@ -858,7 +880,7 @@ async def _run_mafia_lifecycle(bot: Bot, db: Database, game: MafiaGame) -> None:
         except TelegramAPIError:
             pass
     finally:
-        await _unlock_chat(bot, game)
+        await _unlock_chat(bot, game, force=True)
         _cleanup_game(game)
 
 
@@ -893,7 +915,7 @@ async def cmd_stop_mafia(
     game.phase_event.set()
     if game.task and not game.task.done():
         game.task.cancel()
-    await _unlock_chat(bot, game)
+    await _unlock_chat(bot, game, force=True)
     _cleanup_game(game)
     await message.reply("🛑 Игра «Мафия» остановлена, чат открыт!")
 

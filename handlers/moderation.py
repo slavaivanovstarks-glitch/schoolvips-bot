@@ -785,7 +785,11 @@ async def cmd_lock_chat(message: Message, bot: Bot, db: Database, config: Config
         await message.reply("❌ Режим тишины доступен старшей администрации и владельцу.")
         return
     try:
-        await bot.set_chat_permissions(chat_id=message.chat.id, permissions=LOCK_CHAT_PERMISSIONS)
+        await bot.set_chat_permissions(
+            chat_id=message.chat.id,
+            permissions=LOCK_CHAT_PERMISSIONS,
+            use_independent_chat_permissions=True,
+        )
         await message.reply(
             "🔒 <b>Режим тишины включён!</b> Обычные участники временно не могут писать.\n"
             "Открыть чат: <code>!чат открыть</code>"
@@ -808,7 +812,11 @@ async def cmd_unlock_chat(message: Message, bot: Bot, db: Database, config: Conf
         await message.reply("❌ Открыть чат может старшая администрация или владелец.")
         return
     try:
-        await bot.set_chat_permissions(chat_id=message.chat.id, permissions=UNLOCK_CHAT_PERMISSIONS)
+        await bot.set_chat_permissions(
+            chat_id=message.chat.id,
+            permissions=UNLOCK_CHAT_PERMISSIONS,
+            use_independent_chat_permissions=True,
+        )
         await message.reply("🔓 <b>Чат открыт!</b> Все участники снова могут общаться.")
     except TelegramAPIError as exc:
         await message.reply(f"❌ Не удалось открыть чат: <code>{esc(str(exc))}</code>")

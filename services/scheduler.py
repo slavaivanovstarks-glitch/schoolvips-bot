@@ -35,7 +35,7 @@ async def restore_user_chat_permissions(bot: Bot, chat_id: int, user_id: int) ->
     perms = UNMUTE_FALLBACK_PERMISSIONS
     try:
         chat = await bot.get_chat(chat_id)
-        if chat.permissions is not None:
+        if chat.permissions is not None and chat.permissions.can_send_messages is True:
             perms = chat.permissions
     except TelegramAPIError:
         pass
@@ -44,6 +44,7 @@ async def restore_user_chat_permissions(bot: Bot, chat_id: int, user_id: int) ->
         chat_id=chat_id,
         user_id=user_id,
         permissions=perms,
+        use_independent_chat_permissions=True,
     )
 
 
