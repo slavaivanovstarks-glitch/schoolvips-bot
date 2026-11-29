@@ -21,7 +21,7 @@ from config import Config
 from database.db import Database
 from handlers import register_all_routers
 from middlewares.activity import ActivityMiddleware
-from services.scheduler import punishment_expiration_worker
+from services.scheduler import children_care_worker, punishment_expiration_worker
 
 logger = logging.getLogger("schoolvips")
 
@@ -81,10 +81,14 @@ async def main() -> None:
 
     await configure_bot_profile(bot, config)
 
-    # Запускаем фоновый планировщик истечения мутов и временных банов
+    # Запускаем фоновые планировщики (наказания и уход за детьми)
     scheduler_task = asyncio.create_task(
         punishment_expiration_worker(bot, db, interval_seconds=30),
         name="punishment_scheduler",
+    )
+    children_task = asyncio.create_task(
+        children_care_worker(bot, db, interval_seconds=300),
+        name="children_care_scheduler",
     )
 
     try:
@@ -101,11 +105,12 @@ async def main() -> None:
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
-        scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+        for task in (scheduler_task, children_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await bot.session.close()
         await db.close()
         logger.info("Бот корректно остановлен.")

@@ -53,6 +53,7 @@ _ALLOWED_MEMBER_FIELDS = {
     "last_daily_at",
     "daily_streak",
     "last_farm_at",
+    "last_roulette_at",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -156,6 +157,7 @@ class Database:
                 last_daily_at INTEGER NOT NULL DEFAULT 0,
                 daily_streak INTEGER NOT NULL DEFAULT 0,
                 last_farm_at INTEGER NOT NULL DEFAULT 0,
+                last_roulette_at INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -206,10 +208,38 @@ class Database:
                 user1_id INTEGER NOT NULL,
                 user2_id INTEGER NOT NULL,
                 married_at INTEGER NOT NULL,
+                last_wedding_night_at INTEGER NOT NULL DEFAULT 0,
+                wedding_nights_count INTEGER NOT NULL DEFAULT 0,
                 UNIQUE (chat_id, user1_id),
                 UNIQUE (chat_id, user2_id)
             );
             CREATE INDEX IF NOT EXISTS idx_marriages_chat ON marriages(chat_id, married_at ASC);
+
+            CREATE TABLE IF NOT EXISTS children (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                marriage_id INTEGER NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                gender TEXT NOT NULL DEFAULT 'boy',
+                satiety INTEGER NOT NULL DEFAULT 100,
+                happiness INTEGER NOT NULL DEFAULT 100,
+                last_fed_at INTEGER NOT NULL DEFAULT 0,
+                last_walk_at INTEGER NOT NULL DEFAULT 0,
+                last_decay_at INTEGER NOT NULL,
+                warned_low INTEGER NOT NULL DEFAULT 0,
+                born_at INTEGER NOT NULL,
+                FOREIGN KEY (marriage_id) REFERENCES marriages(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_children_chat ON children(chat_id);
+
+            CREATE TABLE IF NOT EXISTS mafia_preset_roles (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role_key TEXT NOT NULL,
+                set_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
 
             CREATE TABLE IF NOT EXISTS pets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -261,6 +291,20 @@ class Database:
         if "nickname" not in cm_cols:
             await self.conn.execute(
                 "ALTER TABLE chat_members ADD COLUMN nickname TEXT DEFAULT NULL"
+            )
+        if "last_roulette_at" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN last_roulette_at INTEGER NOT NULL DEFAULT 0"
+            )
+        cur_mar = await self.conn.execute("PRAGMA table_info(marriages)")
+        mar_cols = {row["name"] for row in await cur_mar.fetchall()}
+        if "last_wedding_night_at" not in mar_cols:
+            await self.conn.execute(
+                "ALTER TABLE marriages ADD COLUMN last_wedding_night_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "wedding_nights_count" not in mar_cols:
+            await self.conn.execute(
+                "ALTER TABLE marriages ADD COLUMN wedding_nights_count INTEGER NOT NULL DEFAULT 0"
             )
         await self.conn.commit()
 
@@ -1278,3 +1322,150 @@ class Database:
             (chat_id,),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Брачная ночь и дети супругов (children)
+    # ==========================================================================
+    async def record_wedding_night(self, marriage_id: int, now_ts: int | None = None) -> int:
+        now = now_ts or int(time.time())
+        await self.conn.execute(
+            """
+            UPDATE marriages
+            SET last_wedding_night_at = ?, wedding_nights_count = wedding_nights_count + 1
+            WHERE id = ?
+            """,
+            (now, marriage_id),
+        )
+        await self.conn.commit()
+        cur = await self.conn.execute(
+            "SELECT wedding_nights_count FROM marriages WHERE id = ?", (marriage_id,)
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 1
+
+    async def get_child_by_marriage(self, marriage_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM children WHERE marriage_id = ?",
+            (marriage_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_child_by_user(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        marriage = await self.get_marriage(chat_id, user_id)
+        if not marriage:
+            return None
+        return await self.get_child_by_marriage(int(marriage["id"]))
+
+    async def create_child(
+        self, chat_id: int, marriage_id: int, name: str, gender: str
+    ) -> dict[str, Any] | None:
+        now = int(time.time())
+        try:
+            await self.conn.execute(
+                """
+                INSERT INTO children (
+                    chat_id, marriage_id, name, gender, satiety, happiness,
+                    last_fed_at, last_walk_at, last_decay_at, warned_low, born_at
+                ) VALUES (?, ?, ?, ?, 100, 100, ?, ?, ?, 0, ?)
+                """,
+                (chat_id, marriage_id, name.strip(), gender, now, now, now, now),
+            )
+            await self.conn.commit()
+        except aiosqlite.IntegrityError:
+            return None
+        return await self.get_child_by_marriage(marriage_id)
+
+    async def update_child(self, child_id: int, **kwargs: Any) -> None:
+        allowed = {
+            "name",
+            "satiety",
+            "happiness",
+            "last_fed_at",
+            "last_walk_at",
+            "last_decay_at",
+            "warned_low",
+        }
+        valid = {k: v for k, v in kwargs.items() if k in allowed}
+        if not valid:
+            return
+        clauses = ", ".join(f"{col} = ?" for col in valid)
+        values = list(valid.values()) + [child_id]
+        await self.conn.execute(f"UPDATE children SET {clauses} WHERE id = ?", values)
+        await self.conn.commit()
+
+    async def delete_child(self, child_id: int) -> bool:
+        cur = await self.conn.execute("DELETE FROM children WHERE id = ?", (child_id,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def list_all_children_with_parents(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT c.*, m.user1_id, m.user2_id,
+                   u1.full_name AS user1_name, u2.full_name AS user2_name
+            FROM children c
+            JOIN marriages m ON m.id = c.marriage_id
+            LEFT JOIN users u1 ON u1.user_id = m.user1_id
+            LEFT JOIN users u2 ON u2.user_id = m.user2_id
+            """
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Предварительная выдача ролей Мафии (владелец через админ-панель)
+    # ==========================================================================
+    async def set_mafia_preset_role(
+        self, chat_id: int, user_id: int, role_key: str, set_by: int
+    ) -> None:
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO mafia_preset_roles (chat_id, user_id, role_key, set_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                role_key = excluded.role_key,
+                set_by = excluded.set_by,
+                created_at = excluded.created_at
+            """,
+            (chat_id, user_id, role_key, set_by, now),
+        )
+        await self.conn.commit()
+
+    async def delete_mafia_preset_role(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM mafia_preset_roles WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_mafia_preset_roles(self, chat_id: int) -> dict[int, str]:
+        cur = await self.conn.execute(
+            "SELECT user_id, role_key FROM mafia_preset_roles WHERE chat_id = ?",
+            (chat_id,),
+        )
+        return {int(r["user_id"]): str(r["role_key"]) for r in await cur.fetchall()}
+
+    async def list_mafia_preset_roles_detailed(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT mp.*, u.full_name, u.username_display
+            FROM mafia_preset_roles mp
+            LEFT JOIN users u ON u.user_id = mp.user_id
+            WHERE mp.chat_id = ?
+            ORDER BY mp.created_at DESC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def clear_mafia_preset_roles_for_users(self, chat_id: int, user_ids: list[int]) -> None:
+        if not user_ids:
+            return
+        placeholders = ",".join("?" for _ in user_ids)
+        await self.conn.execute(
+            f"DELETE FROM mafia_preset_roles WHERE chat_id = ? AND user_id IN ({placeholders})",
+            [chat_id, *user_ids],
+        )
+        await self.conn.commit()

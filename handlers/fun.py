@@ -19,6 +19,9 @@ from utils.constants import (
     FARM_COOLDOWN_SECONDS,
     MAGIC_BALL_ANSWERS,
     PET_CATALOG,
+    ROULETTE_COOLDOWN_SECONDS,
+    ROULETTE_MAX_BET,
+    ROULETTE_MIN_BET,
     RP_ACTIONS,
 )
 from utils.formatting import (
@@ -719,3 +722,181 @@ async def cmd_transfer(message: Message, cmd_args: str, bot: Bot, db: Database) 
         f"💸 {user_mention(message.from_user.id, message.from_user.full_name)} перевёл(а) "
         f"<b>{format_coins(amount)}</b> участнику {user_mention(target.user_id, target.full_name)}!"
     )
+
+
+# ==============================================================================
+# Рулетка (!рулетка <ставка> [красное|черное|зеленое|0-36]) с КД против спама
+# ==============================================================================
+_RED_NUMBERS = frozenset({
+    1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36
+})
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("рулетка", "roulette"),
+)
+async def cmd_roulette(message: Message, cmd_args: str, db: Database) -> None:
+    """
+    !рулетка <ставка> [красное | чёрное | зелёное | число 0-36]
+    Игрок либо теряет ставку, либо выигрывает с множителем. Защищена КД (60 сек).
+    """
+    if not message.from_user:
+        return
+    chat = await db.ensure_chat(message.chat.id)
+    if not chat["fun_enabled"]:
+        await message.reply("ℹ️ Раздел веселья временно отключён владельцем беседы.")
+        return
+
+    tokens = cmd_args.strip().split()
+    if not tokens or not tokens[0].isdigit():
+        await message.reply(
+            "🎰 <b>Рулетка SchoolVips</b>\n\n"
+            "<b>Использование:</b>\n"
+            "• <code>!рулетка 100</code> — классическое вращение (проигрыш или ×1.5 / ×2 / ×3 / ×5)\n"
+            "• <code>!рулетка 100 красное</code> / <code>черное</code> — удвоение ставки (×2)\n"
+            "• <code>!рулетка 100 зеленое</code> — выпадение 0 (×14!)\n"
+            "• <code>!рулетка 100 17</code> — ставка на точное число 0–36 (×12!)\n\n"
+            f"⏳ <i>Перезарядка (КД): {ROULETTE_COOLDOWN_SECONDS} сек. • "
+            f"Ставка: от {ROULETTE_MIN_BET} до {format_coins(ROULETTE_MAX_BET)}</i>"
+        )
+        return
+
+    bet = int(tokens[0])
+    if not (ROULETTE_MIN_BET <= bet <= ROULETTE_MAX_BET):
+        await message.reply(
+            f"❌ Ставка должна быть от <b>{format_coins(ROULETTE_MIN_BET)}</b> "
+            f"до <b>{format_coins(ROULETTE_MAX_BET)}</b>."
+        )
+        return
+
+    member = await db.ensure_member(message.chat.id, message.from_user.id)
+    now = int(time.time())
+    last_spin = int(member.get("last_roulette_at", 0))
+    if last_spin > 0 and (now - last_spin) < ROULETTE_COOLDOWN_SECONDS:
+        rem = ROULETTE_COOLDOWN_SECONDS - (now - last_spin)
+        await message.reply(
+            f"⏳ Рулетка ещё крутится! Подождите <b>{format_duration_ru(rem)}</b> перед следующей ставкой."
+        )
+        return
+
+    if int(member["balance"]) < bet:
+        await message.reply(
+            f"❌ Недостаточно SV-коинов! Ваш баланс: <b>{format_coins(member['balance'])}</b>."
+        )
+        return
+
+    mode = tokens[1].lower() if len(tokens) > 1 else ""
+    # Списываем ставку и ставим КД
+    await db.add_balance(message.chat.id, message.from_user.id, -bet)
+    await db.set_member_fields(message.chat.id, message.from_user.id, last_roulette_at=now)
+
+    actor_link = user_mention(message.from_user.id, message.from_user.full_name)
+
+    # Режим 1: классическая рулетка без указания сектора (проигрыш или множитель с надбавкой)
+    if not mode:
+        roll = random.random()
+        if roll < 0.50:
+            mult = 0.0
+            sector_label = "💀 Пустой сектор"
+        elif roll < 0.80:
+            mult = 1.5
+            sector_label = "🍀 Бронзовый сектор (×1.5)"
+        elif roll < 0.94:
+            mult = 2.0
+            sector_label = "🔥 Серебряный сектор (×2.0)"
+        elif roll < 0.99:
+            mult = 3.0
+            sector_label = "💎 Золотой сектор (×3.0)"
+        else:
+            mult = 5.0
+            sector_label = "👑 ДЖЕКПОТ SchoolVips (×5.0)"
+
+        payout = int(round(bet * mult))
+        if payout > 0:
+            new_bal = await db.add_balance(message.chat.id, message.from_user.id, payout)
+            profit = payout - bet
+            await message.reply(
+                f"🎰 <b>Рулетка SchoolVips</b> — {actor_link}\n\n"
+                f"🎯 Выпало: <b>{sector_label}</b>\n"
+                f"🎉 Вы выиграли <b>{format_coins(payout)}</b> (чистая надбавка: <b>+{format_coins(profit)}</b>)!\n"
+                f"💰 Баланс: <b>{format_coins(new_bal)}</b>"
+            )
+        else:
+            mem_after = await db.ensure_member(message.chat.id, message.from_user.id)
+            await message.reply(
+                f"🎰 <b>Рулетка SchoolVips</b> — {actor_link}\n\n"
+                f"🎯 Выпало: <b>{sector_label}</b>\n"
+                f"💸 Вы потеряли ставку <b>{format_coins(bet)}</b>. Повезёт в следующий раз!\n"
+                f"💰 Баланс: <b>{format_coins(mem_after['balance'])}</b>"
+            )
+        return
+
+    # Режим 2: европейская рулетка (0–36: красное / чёрное / зелёное / точное число)
+    choice_type: str | None = None
+    choice_num: int | None = None
+    if mode in ("красное", "красный", "к", "red"):
+        choice_type = "red"
+        choice_label = "🔴 Красное"
+    elif mode in ("черное", "чёрное", "черный", "чёрный", "ч", "black"):
+        choice_type = "black"
+        choice_label = "⚫ Чёрное"
+    elif mode in ("зеленое", "зелёное", "зеленый", "зелёный", "з", "зеро", "green"):
+        choice_type = "green"
+        choice_label = "🟢 Зелёное (0)"
+    elif mode.isdigit() and 0 <= int(mode) <= 36:
+        choice_type = "number"
+        choice_num = int(mode)
+        choice_label = f"🎯 Число {choice_num}"
+    else:
+        # Некорректный сектор — возвращаем ставку и сбрасываем КД
+        await db.add_balance(message.chat.id, message.from_user.id, bet)
+        await db.set_member_fields(message.chat.id, message.from_user.id, last_roulette_at=last_spin)
+        await message.reply(
+            "❌ Неизвестный сектор! Доступно: <code>красное</code>, <code>черное</code>, "
+            "<code>зеленое</code>, число <code>0–36</code> или просто <code>!рулетка 100</code>."
+        )
+        return
+
+    rolled = random.randint(0, 36)
+    if rolled == 0:
+        rolled_color = "green"
+        rolled_badge = "🟢 0 (Зелёное)"
+    elif rolled in _RED_NUMBERS:
+        rolled_color = "red"
+        rolled_badge = f"🔴 {rolled} (Красное)"
+    else:
+        rolled_color = "black"
+        rolled_badge = f"⚫ {rolled} (Чёрное)"
+
+    mult = 0
+    if choice_type == "red" and rolled_color == "red":
+        mult = 2
+    elif choice_type == "black" and rolled_color == "black":
+        mult = 2
+    elif choice_type == "green" and rolled_color == "green":
+        mult = 14
+    elif choice_type == "number" and rolled == choice_num:
+        mult = 12
+
+    if mult > 0:
+        payout = bet * mult
+        profit = payout - bet
+        new_bal = await db.add_balance(message.chat.id, message.from_user.id, payout)
+        await message.reply(
+            f"🎰 <b>Рулетка SchoolVips</b> — {actor_link}\n\n"
+            f"📌 Ставка: <b>{format_coins(bet)}</b> на <b>{choice_label}</b>\n"
+            f"🎡 Шарик остановился на: <b>{rolled_badge}</b>\n"
+            f"🎉 Победа (×{mult})! Вы получили <b>{format_coins(payout)}</b> "
+            f"(надбавка <b>+{format_coins(profit)}</b>)!\n"
+            f"💰 Баланс: <b>{format_coins(new_bal)}</b>"
+        )
+    else:
+        mem_after = await db.ensure_member(message.chat.id, message.from_user.id)
+        await message.reply(
+            f"🎰 <b>Рулетка SchoolVips</b> — {actor_link}\n\n"
+            f"📌 Ставка: <b>{format_coins(bet)}</b> на <b>{choice_label}</b>\n"
+            f"🎡 Шарик остановился на: <b>{rolled_badge}</b>\n"
+            f"💸 Ставка <b>{format_coins(bet)}</b> сгорела.\n"
+            f"💰 Баланс: <b>{format_coins(mem_after['balance'])}</b>"
+        )

@@ -31,6 +31,7 @@ from utils.command_filter import PrefixCommand
 from utils.constants import (
     BOT_DISPLAY_NAME,
     CREATOR_RANK_LEVEL,
+    MAFIA_ROLES,
     MEMBER_RANK_LEVEL,
     PERMISSION_KEYS,
     PERMISSION_LABELS,
@@ -121,6 +122,9 @@ async def _render_home(db: Database, chat_id: int) -> tuple[str, InlineKeyboardM
                 InlineKeyboardButton(text="⚙️ Настройки бота", callback_data=f"adm:cfg:{chat_id}"),
             ],
             [
+                InlineKeyboardButton(text="🎭 Мафия: предвыдача ролей", callback_data=f"adm:mafia:{chat_id}"),
+            ],
+            [
                 InlineKeyboardButton(text="💾 Бэкап БД", callback_data=f"adm:backup:{chat_id}"),
                 InlineKeyboardButton(text="📥 Восстановить БД", callback_data=f"adm:restore:{chat_id}"),
             ],
@@ -196,6 +200,14 @@ async def _render_user_card(
     else:
         mar_str = "Нет"
 
+    presets = await db.get_mafia_preset_roles(chat_id)
+    pre_key = presets.get(uid)
+    pre_role_str = (
+        f"{MAFIA_ROLES[pre_key].emoji} {esc(MAFIA_ROLES[pre_key].name)}"
+        if pre_key and pre_key in MAFIA_ROLES
+        else "Случайно"
+    )
+
     text = (
         f"👤 <b>Карточка участника (Админ-панель)</b>\n\n"
         f"🪪 Имя: {user_mention(uid, name)} (<code>{uid}</code>)\n"
@@ -204,6 +216,7 @@ async def _render_user_card(
         f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
         f"🐾 Питомец: <b>{pet_str}</b>\n"
         f"💍 Брак: {mar_str}\n"
+        f"🎭 Роль в след. Мафии: <b>{pre_role_str}</b>\n"
         f"❤️ Репутация: <b>{m['reputation']}</b> • ⚠️ Преды: <b>{m['warns_count']}/{chat['max_warns']}</b>"
     )
 
@@ -220,6 +233,9 @@ async def _render_user_card(
             [
                 InlineKeyboardButton(text="💍 Брак", callback_data=f"adm:umar:{chat_id}:{uid}"),
                 InlineKeyboardButton(text="🛡 Модерация", callback_data=f"adm:umod:{chat_id}:{uid}"),
+            ],
+            [
+                InlineKeyboardButton(text="🎭 Предвыдать роль в Мафии", callback_data=f"adm:umaf:{chat_id}:{uid}"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ К участникам", callback_data=f"adm:users:{chat_id}:0"),
@@ -1104,6 +1120,94 @@ async def cb_admin_panel(
             f"• ⚠️ Лимит предупреждений: <b>{chat['max_warns']}</b> → <b>{w_act}</b>",
             kb,
         )
+        return
+
+    # ----- Предвыдача роли в Мафии конкретному участнику -----
+    if section == "umaf" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            role_choice = parts[4]
+            if role_choice == "clear":
+                await db.delete_mafia_preset_role(chat_id, uid)
+                await callback.answer("Предвыдача роли сброшена ♻️")
+            elif role_choice in MAFIA_ROLES:
+                await db.set_mafia_preset_role(chat_id, uid, role_choice, callback.from_user.id)
+                r_info = MAFIA_ROLES[role_choice]
+                await callback.answer(f"Назначена роль: {r_info.emoji} {r_info.name} ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        presets = await db.get_mafia_preset_roles(chat_id)
+        cur_key = presets.get(uid)
+        cur_str = (
+            f"{MAFIA_ROLES[cur_key].emoji} <b>{esc(MAFIA_ROLES[cur_key].name)}</b>"
+            if cur_key and cur_key in MAFIA_ROLES
+            else "<i>Случайно (не задана)</i>"
+        )
+        rows: list[list[InlineKeyboardButton]] = []
+        pair: list[InlineKeyboardButton] = []
+        for rk, rinfo in MAFIA_ROLES.items():
+            mark = "✅ " if cur_key == rk else ""
+            pair.append(
+                InlineKeyboardButton(
+                    text=f"{mark}{rinfo.emoji} {rinfo.name}",
+                    callback_data=f"adm:umaf:{chat_id}:{uid}:{rk}",
+                )
+            )
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+        if cur_key:
+            rows.append([
+                InlineKeyboardButton(
+                    text="♻️ Сбросить предвыдачу (случайная роль)",
+                    callback_data=f"adm:umaf:{chat_id}:{uid}:clear",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+        await _safe_edit(
+            callback,
+            f"🎭 <b>Предвыдача роли в Мафии — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущая предвыдача: {cur_str}\n\n"
+            f"<i>Участник получит выбранную роль на ближайшей игре <code>!мафия</code>, "
+            f"если присоединится к ней (после старта предвыдача сбрасывается).</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Обзор всех предвыданных ролей Мафии -----
+    if section == "mafia":
+        if len(parts) == 5 and parts[3] == "del":
+            await db.delete_mafia_preset_role(chat_id, int(parts[4]))
+            await callback.answer("Предвыдача удалена 🗑")
+
+        detailed = await db.list_mafia_preset_roles_detailed(chat_id)
+        lines = [
+            "🎭 <b>Мафия — Предварительная выдача ролей</b>\n",
+            "Здесь отображаются роли, заранее назначенные вами на следующую партию <code>!мафия</code>:\n",
+        ]
+        rows = [
+            [InlineKeyboardButton(text="👤 Выбрать участника для выдачи роли", callback_data=f"adm:users:{chat_id}:0")]
+        ]
+        if not detailed:
+            lines.append("<i>Сейчас предвыданных ролей нет — все роли раздаются случайно.</i>")
+        else:
+            for item in detailed:
+                uid = int(item["user_id"])
+                uname = item["full_name"] or f"ID {uid}"
+                rk = item["role_key"]
+                rinfo = MAFIA_ROLES.get(rk)
+                rlabel = f"{rinfo.emoji} {rinfo.name}" if rinfo else rk
+                lines.append(f"• {user_mention(uid, uname)} → <b>{esc(rlabel)}</b>")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"🗑 Снять ({uname[:18]}: {rlabel})",
+                        callback_data=f"adm:mafia:{chat_id}:del:{uid}",
+                    )
+                ])
+        rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+        await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
         return
 
     # ----- Бэкап SQLite базы данных -----

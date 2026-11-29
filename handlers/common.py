@@ -87,6 +87,10 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!брак</code> (ответом или <code>@user</code>) — сделать предложение\n"
         "• <code>!мой брак</code> — информация о вашем браке и прогресс\n"
         "• <code>!браки</code> — список всех браков с фильтром по категориям\n"
+        "• <code>!брачная ночь</code> — провести брачную ночь с супругом (+XP и SV)\n"
+        "• <code>!родить [имя]</code> — родить ребёнка в браке\n"
+        "• <code>!ребёнок</code> — карточка малыша (кормить, выгуливать! Без ухода он погибнет)\n"
+        "• <code>!имя ребёнка &lt;имя&gt;</code> — задать/изменить имя ребёнка\n"
         "• <code>!развод</code> — расторгнуть брак\n\n"
         "<b>Категории браков SchoolVips:</b>\n"
         "• 💍 Обычный брак — до 3 месяцев\n"
@@ -97,6 +101,10 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
     "fun": (
         "🎮 Веселье, экономика и питомцы",
         "• <code>!кнб [ставка]</code> — Камень-Ножницы-Бумага между участниками\n"
+        "• <code>!крестики [ставка]</code> — Крестики-нолики 1 на 1 (❌ против ⭕)\n"
+        "• <code>!мафия</code> / <code>!стоп мафия</code> — полноценная Мафия с секретными ролями в ЛС и ночной тишиной\n"
+        "• <code>!покер [ставка]</code> — Техасский Холдем (1 победитель забирает весь банк SV!)\n"
+        "• <code>!рулетка &lt;ставка&gt; [красное|черное|зеленое|0-36]</code> — рулетка на SV (КД 1 мин.)\n"
         "• <code>!ударить</code> / <code>!шлёпнуть</code> / <code>!подарить</code> / <code>!обнять</code> / <code>!поцеловать</code> (все: <code>!рп</code>)\n"
         "• <code>!вероятность &lt;событие&gt;</code> — какова вероятность, что...\n"
         "• <code>!кто &lt;текст&gt;</code> / <code>!выбери А или Б</code> / <code>!шар &lt;вопрос&gt;</code> / <code>!кубик</code>\n"
@@ -153,11 +161,23 @@ def _build_help_view(section: str = "general") -> tuple[str, InlineKeyboardMarku
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) -> None:
-    """Приветствие бота в личных сообщениях или по /start."""
+    """Приветствие бота в личных сообщениях или по /start (включая deep-link входа в Мафию)."""
     if message.chat.type != ChatType.PRIVATE:
         text, kb = _build_help_view("general")
         await message.reply(text, reply_markup=kb)
         return
+
+    # Поддержка deep-link /start mafia_<chat_id> для мгновенной записи в игру Мафия
+    if message.text and message.from_user:
+        parts = message.text.strip().split(maxsplit=1)
+        if len(parts) == 2 and parts[1].startswith("mafia_"):
+            raw_cid = parts[1][6:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.mafia import join_mafia_from_deeplink
+
+                res = await join_mafia_from_deeplink(bot, db, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
 
     me = await bot.get_me()
     add_url = f"https://t.me/{me.username}?startgroup=true" if me.username else None
@@ -249,6 +269,10 @@ async def cmd_profile(
             f"💍 Брак: {tier.emoji} <b>{esc(tier.title)}</b> с {user_mention(sp_id, sp_name)} "
             f"({format_duration_ru(dur, compact=True)})"
         )
+        child = await db.get_child_by_marriage(int(marriage["id"]))
+        if child:
+            c_em = "👦" if child["gender"] == "boy" else "👧"
+            marriage_line += f"\n👶 Ребёнок: {c_em} <b>{esc(child['name'])}</b> (🍼 {child['satiety']}% • 🧸 {child['happiness']}%)"
     else:
         marriage_line = "💍 Брак: <i>не состоит</i>"
 
