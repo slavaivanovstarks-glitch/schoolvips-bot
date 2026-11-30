@@ -47,6 +47,8 @@ async def on_voice_message(message: Message, bot: Bot, db: Database, config: Con
         await bot.download(message.voice, destination=ogg_path)
         transcript = await transcribe_voice_ogg(
             ogg_path,
+            deepgram_api_key=config.deepgram_api_key,
+            assemblyai_api_key=config.assemblyai_api_key,
             groq_api_key=config.groq_api_key,
             openai_api_key=config.openai_api_key,
         )

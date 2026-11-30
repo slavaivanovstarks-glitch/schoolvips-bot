@@ -61,6 +61,19 @@ async def main() -> None:
     await db.connect()
     logger.info("База данных подключена: %s", config.database_path)
 
+    stt_engine = (
+        "Deepgram (Nova-3 / Nova-2)"
+        if config.deepgram_api_key
+        else "AssemblyAI"
+        if config.assemblyai_api_key
+        else "Groq Whisper"
+        if config.groq_api_key
+        else "OpenAI Whisper"
+        if config.openai_api_key
+        else "встроенный бесплатный Google STT"
+    )
+    logger.info("Движок расшифровки голосовых (STT): %s", stt_engine)
+
     bot = Bot(
         token=config.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),

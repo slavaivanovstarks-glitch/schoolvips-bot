@@ -38,10 +38,169 @@ def _get_ffmpeg_binary() -> str | None:
     return shutil.which("ffmpeg")
 
 
+_WHISPER_HALLUCINATION_PHRASES = (
+    "субтитры создавал",
+    "субтитры делал",
+    "субтитры подогнал",
+    "продолжение следует",
+    "спасибо за просмотр",
+    "подписывайтесь на канал",
+    "редактор субтитров",
+    "корректор",
+)
+
+
+def _clean_whisper_segments(data: dict) -> str | None:
+    """Извлечь текст из verbose_json ответа Whisper, отфильтровав тишину и типичные галлюцинации."""
+    segments = data.get("segments")
+    if isinstance(segments, list) and segments:
+        kept: list[str] = []
+        for seg in segments:
+            seg_text = (seg.get("text") or "").strip()
+            if not seg_text:
+                continue
+            no_speech = float(seg.get("no_speech_prob", 0.0) or 0.0)
+            low = seg_text.lower()
+            if no_speech > 0.85 and len(seg_text) < 40:
+                continue
+            if any(h in low for h in _WHISPER_HALLUCINATION_PHRASES):
+                continue
+            kept.append(seg_text)
+        joined = " ".join(kept).strip()
+        if joined:
+            return joined
+
+    text = (data.get("text") or "").strip()
+    if not text:
+        return None
+    if any(h in text.lower() for h in _WHISPER_HALLUCINATION_PHRASES) and len(text) < 60:
+        return None
+    return text
+
+
+def parse_deepgram_response(data: dict) -> str | None:
+    """Извлечь расшифрованный текст с пунктуацией из ответа Deepgram /v1/listen."""
+    try:
+        channels = data.get("results", {}).get("channels") or []
+        if not channels:
+            return None
+        alts = channels[0].get("alternatives") or []
+        if not alts:
+            return None
+        text = (alts[0].get("transcript") or "").strip()
+        return text or None
+    except Exception:
+        return None
+
+
+async def _transcribe_via_deepgram(
+    ogg_path: Path, api_key: str, timeout_sec: float = 25.0
+) -> str | None:
+    """
+    Распознать .ogg напрямую через Deepgram Nova-3 (с запасным переключением на Nova-2).
+    Поддерживает русский язык, автоматическую пунктуацию (smart_format + punctuate) и OGG/Opus напрямую!
+    """
+    timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    headers = {
+        "Authorization": f"Token {api_key}",
+        "Content-Type": "audio/ogg",
+    }
+    try:
+        audio_bytes = ogg_path.read_bytes()
+    except OSError as exc:
+        logger.warning("Не удалось прочитать OGG для Deepgram: %s", exc)
+        return None
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in ("nova-3", "nova-2"):
+            url = (
+                f"https://api.deepgram.com/v1/listen"
+                f"?model={model}&language=ru&smart_format=true&punctuate=true"
+            )
+            try:
+                async with session.post(url, headers=headers, data=audio_bytes) as resp:
+                    if resp.status != 200:
+                        err_body = (await resp.text())[:300]
+                        logger.warning(
+                            "Deepgram (%s) вернул статус %s: %s", model, resp.status, err_body
+                        )
+                        continue
+                    data = await resp.json()
+                    text = parse_deepgram_response(data)
+                    if text:
+                        return text
+                    return None  # Тишина / речь не распознана — нет смысла слать в другую модель
+            except Exception as exc:
+                logger.warning("Ошибка Deepgram (%s): %s", model, exc)
+                continue
+    return None
+
+
+async def _transcribe_via_assemblyai(
+    ogg_path: Path, api_key: str, timeout_sec: float = 35.0
+) -> str | None:
+    """Распознать .ogg напрямую через AssemblyAI REST v2 (русский + полная пунктуация)."""
+    timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    headers = {"Authorization": api_key}
+    try:
+        audio_bytes = ogg_path.read_bytes()
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # 1. Загрузка файла .ogg
+            async with session.post(
+                "https://api.assemblyai.com/v2/upload",
+                headers={**headers, "Content-Type": "application/octet-stream"},
+                data=audio_bytes,
+            ) as up_resp:
+                if up_resp.status != 200:
+                    logger.warning("AssemblyAI upload статус %s: %s", up_resp.status, (await up_resp.text())[:200])
+                    return None
+                upload_url = (await up_resp.json()).get("upload_url")
+                if not upload_url:
+                    return None
+
+            # 2. Создание задачи распознавания (русский + автоматическая пунктуация)
+            payload = {
+                "audio_url": upload_url,
+                "language_code": "ru",
+                "punctuate": True,
+                "format_text": True,
+            }
+            async with session.post(
+                "https://api.assemblyai.com/v2/transcript",
+                headers={**headers, "Content-Type": "application/json"},
+                json=payload,
+            ) as tr_resp:
+                if tr_resp.status != 200:
+                    logger.warning("AssemblyAI transcript статус %s: %s", tr_resp.status, (await tr_resp.text())[:200])
+                    return None
+                tid = (await tr_resp.json()).get("id")
+                if not tid:
+                    return None
+
+            # 3. Ожидание результата (обычно 1–3 сек. для коротких ГС)
+            poll_url = f"https://api.assemblyai.com/v2/transcript/{tid}"
+            for _ in range(40):
+                await asyncio.sleep(0.7)
+                async with session.get(poll_url, headers=headers) as p_resp:
+                    if p_resp.status != 200:
+                        continue
+                    pdata = await p_resp.json()
+                    status = pdata.get("status")
+                    if status == "completed":
+                        text = (pdata.get("text") or "").strip()
+                        return text or None
+                    if status == "error":
+                        logger.warning("AssemblyAI ошибка: %s", pdata.get("error"))
+                        return None
+    except Exception as exc:
+        logger.warning("Ошибка AssemblyAI: %s", exc)
+    return None
+
+
 async def _transcribe_via_whisper_api(
     ogg_path: Path, api_url: str, api_key: str, model: str, timeout_sec: float = 25.0
 ) -> str | None:
-    """Распознать .ogg напрямую через OpenAI-совместимый Whisper API (Groq / OpenAI)."""
+    """Распознать .ogg напрямую через OpenAI-совместимый Whisper API (Groq / OpenAI) со знаками препинания."""
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     headers = {"Authorization": f"Bearer {api_key}"}
     try:
@@ -51,15 +210,21 @@ async def _transcribe_via_whisper_api(
         form.add_field("file", audio_bytes, filename="voice.ogg", content_type="audio/ogg")
         form.add_field("model", model)
         form.add_field("language", "ru")
+        form.add_field("temperature", "0")
+        form.add_field("response_format", "verbose_json")
+        form.add_field(
+            "prompt",
+            "Привет, как дела? Обычное голосовое сообщение из беседы со знаками препинания.",
+        )
 
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(api_url, headers=headers, data=form) as resp:
                 if resp.status != 200:
-                    logger.warning("Whisper API (%s) вернул статус %s", model, resp.status)
+                    err_body = (await resp.text())[:300]
+                    logger.warning("Whisper API (%s) вернул статус %s: %s", model, resp.status, err_body)
                     return None
                 data = await resp.json()
-                text = (data.get("text") or "").strip()
-                return text or None
+                return _clean_whisper_segments(data)
     except Exception as exc:
         logger.warning("Ошибка Whisper API (%s): %s", model, exc)
         return None
@@ -123,7 +288,11 @@ def _preprocess_pcm_16k(raw_pcm: bytes, sample_rate: int = _SAMPLE_RATE) -> byte
             if (end_idx - start_idx) >= sample_rate // 4:
                 samples = samples[start_idx:end_idx]
 
-    return samples.tobytes()
+    # Добавляем небольшой мягкий отступ тишины (200 мс в начале и 500 мс в конце),
+    # чтобы Google STT никогда не обрезал самое последнее слово при резком конце записи!
+    lead_pad = bytes(int(sample_rate * 0.2) * _BYTES_PER_SAMPLE)
+    tail_pad = bytes(int(sample_rate * 0.5) * _BYTES_PER_SAMPLE)
+    return lead_pad + samples.tobytes() + tail_pad
 
 
 def _encode_pcm_to_flac_pyav(raw_pcm: bytes, sample_rate: int = _SAMPLE_RATE) -> bytes:
@@ -320,16 +489,29 @@ async def _recognize_flac_chunk_google(
 
 async def transcribe_voice_ogg(
     ogg_path: Path,
+    deepgram_api_key: str = "",
+    assemblyai_api_key: str = "",
     groq_api_key: str = "",
     openai_api_key: str = "",
 ) -> str | None:
     """
     Расшифровать голосовое сообщение Telegram (.ogg/Opus) в русский текст.
-    1. Если указан GROQ_API_KEY / OPENAI_API_KEY — использует Whisper API.
-    2. По умолчанию (без API-ключей и без внешних бинарников flac/ffmpeg!) —
-       декодирует OGG -> чистый PCM (без SIMD-padding, с обрезкой начальной тишины и нормализацией)
-       -> FLAC в памяти через PyAV и распознаёт через асинхронный Google STT (ru-RU).
+    Приоритет движков (с автоматическим откатом на встроенный бесплатный Google STT):
+    1. DEEPGRAM_API_KEY (Deepgram Nova-3 / Nova-2 — полная пунктуация, $200 бесплатный баланс)
+    2. ASSEMBLYAI_API_KEY (AssemblyAI — полная пунктуация, $50 бесплатный баланс)
+    3. GROQ_API_KEY / OPENAI_API_KEY (Whisper API)
+    4. Встроенный бесплатный Google STT (PyAV OGG -> FLAC в памяти, без API-ключей).
     """
+    if deepgram_api_key:
+        res = await _transcribe_via_deepgram(ogg_path, deepgram_api_key)
+        if res:
+            return res
+
+    if assemblyai_api_key:
+        res = await _transcribe_via_assemblyai(ogg_path, assemblyai_api_key)
+        if res:
+            return res
+
     if groq_api_key:
         res = await _transcribe_via_whisper_api(
             ogg_path,

@@ -33,6 +33,8 @@ class Config:
     database_path: Path = BASE_DIR / "data" / "schoolvips.db"
     log_level: str = "INFO"
     a2s_timeout: float = 3.0
+    deepgram_api_key: str = ""
+    assemblyai_api_key: str = ""
     groq_api_key: str = ""
     openai_api_key: str = ""
 
@@ -64,6 +66,8 @@ class Config:
         except ValueError:
             a2s_timeout = 3.0
 
+        deepgram_api_key = os.getenv("DEEPGRAM_API_KEY", "").strip()
+        assemblyai_api_key = os.getenv("ASSEMBLYAI_API_KEY", "").strip()
         groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
 
@@ -75,6 +79,8 @@ class Config:
             database_path=db_path,
             log_level=log_level,
             a2s_timeout=a2s_timeout,
+            deepgram_api_key=deepgram_api_key,
+            assemblyai_api_key=assemblyai_api_key,
             groq_api_key=groq_api_key,
             openai_api_key=openai_api_key,
         )
