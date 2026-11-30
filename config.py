@@ -33,6 +33,8 @@ class Config:
     database_path: Path = BASE_DIR / "data" / "schoolvips.db"
     log_level: str = "INFO"
     a2s_timeout: float = 3.0
+    groq_api_key: str = ""
+    openai_api_key: str = ""
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "Config":
@@ -62,6 +64,9 @@ class Config:
         except ValueError:
             a2s_timeout = 3.0
 
+        groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
+        openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+
         return cls(
             bot_token=bot_token,
             owner_ids=owner_ids,
@@ -70,4 +75,6 @@ class Config:
             database_path=db_path,
             log_level=log_level,
             a2s_timeout=a2s_timeout,
+            groq_api_key=groq_api_key,
+            openai_api_key=openai_api_key,
         )

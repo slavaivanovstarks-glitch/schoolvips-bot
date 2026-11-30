@@ -463,6 +463,24 @@ async def _send_night_prompts(bot: Bot, game: MafiaGame) -> None:
             pass
 
 
+def format_sheriff_check_result(target_p: MafiaPlayer) -> str:
+    """Сформировать точный, неискажённый результат проверки Комиссара с истинной ролью игрока."""
+    r = MAFIA_ROLES[target_p.role]
+    if target_p.role in ("mafia", "don"):
+        side = "🔴 <b>ПРЕСТУПНИК (Команда Мафии)!</b>"
+    elif target_p.role == "maniac":
+        side = "🟣 <b>ОПАСНЫЙ ОДИНОЧКА (Маньяк)!</b>"
+    else:
+        side = "🟢 <b>На стороне города (не мафия)</b>"
+
+    return (
+        f"🕵️ <b>Результат ночной проверки:</b>\n"
+        f"👤 Игрок: <b>{esc(target_p.full_name)}</b>\n"
+        f"🎭 Точная роль: {r.emoji} <b>{esc(r.name)}</b>\n"
+        f"📌 Статус: {side}"
+    )
+
+
 async def _resolve_night(bot: Bot, game: MafiaGame) -> str:
     """Разрешить все ночные ходы в правильном приоритете и вернуть утреннюю сводку."""
     alive_ids = {uid for uid, p in game.players.items() if p.alive}
@@ -494,30 +512,20 @@ async def _resolve_night(bot: Bot, game: MafiaGame) -> str:
     if healed_id is None:
         game.last_healed_id = None
 
-    # 3. Комиссар проверяет цель (если не заблокирован)
+    # 3. Комиссар проверяет цель (если не заблокирован; поддерживаем всех живых комиссаров)
     for uid in alive_ids:
         if game.players[uid].role == "sheriff" and uid in game.night_actions:
             if uid != blocked_id:
                 tid = game.night_actions[uid]
                 target_p = game.players.get(tid)
                 if target_p:
-                    is_evil = target_p.role in ("mafia", "don", "maniac")
-                    verdict = (
-                        "🔴 <b>ПРЕСТУПНИК (Мафия / Маньяк)!</b>"
-                        if is_evil
-                        else "🟢 <b>Мирный житель!</b>"
-                    )
                     try:
                         await bot.send_message(
                             chat_id=uid,
-                            text=(
-                                f"🕵️ <b>Результат ночной проверки:</b>\n"
-                                f"Игрок <b>{esc(target_p.full_name)}</b> — {verdict}"
-                            ),
+                            text=format_sheriff_check_result(target_p),
                         )
                     except TelegramAPIError:
                         pass
-            break
 
     # 4. Ход Мафии (приоритет у Дона; если мафиози заблокирован — его голос не считается)
     mafia_target: int | None = None

@@ -36,6 +36,8 @@ _ALLOWED_CHAT_FIELDS = {
     "warn_mute_seconds",
     "fun_enabled",
     "marriages_enabled",
+    "voice_to_text_enabled",
+    "blackjack_cooldown",
 }
 
 _ALLOWED_MEMBER_FIELDS = {
@@ -54,6 +56,7 @@ _ALLOWED_MEMBER_FIELDS = {
     "daily_streak",
     "last_farm_at",
     "last_roulette_at",
+    "last_blackjack_at",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -125,6 +128,8 @@ class Database:
                 warn_mute_seconds INTEGER NOT NULL DEFAULT 86400,
                 fun_enabled INTEGER NOT NULL DEFAULT 1,
                 marriages_enabled INTEGER NOT NULL DEFAULT 1,
+                voice_to_text_enabled INTEGER NOT NULL DEFAULT 1,
+                blackjack_cooldown INTEGER NOT NULL DEFAULT 60,
                 default_servers_seeded INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -158,6 +163,7 @@ class Database:
                 daily_streak INTEGER NOT NULL DEFAULT 0,
                 last_farm_at INTEGER NOT NULL DEFAULT 0,
                 last_roulette_at INTEGER NOT NULL DEFAULT 0,
+                last_blackjack_at INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -182,6 +188,7 @@ class Database:
                 can_manage_ranks INTEGER NOT NULL DEFAULT 0,
                 can_pin INTEGER NOT NULL DEFAULT 0,
                 can_notes INTEGER NOT NULL DEFAULT 0,
+                can_call_all INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, level)
             );
 
@@ -286,6 +293,25 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE chats ADD COLUMN default_servers_seeded INTEGER NOT NULL DEFAULT 0"
             )
+        if "voice_to_text_enabled" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN voice_to_text_enabled INTEGER NOT NULL DEFAULT 1"
+            )
+        if "blackjack_cooldown" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN blackjack_cooldown INTEGER NOT NULL DEFAULT 60"
+            )
+        cur_ranks = await self.conn.execute("PRAGMA table_info(ranks)")
+        rank_cols = {row["name"] for row in await cur_ranks.fetchall()}
+        if "can_call_all" not in rank_cols:
+            await self.conn.execute(
+                "ALTER TABLE ranks ADD COLUMN can_call_all INTEGER NOT NULL DEFAULT 0"
+            )
+            # Выдаём право по умолчанию Зам. создателя (4) и Создателю (100)
+            await self.conn.execute(
+                "UPDATE ranks SET can_call_all = 1 WHERE level IN (4, ?)",
+                (CREATOR_RANK_LEVEL,),
+            )
         cur_cm = await self.conn.execute("PRAGMA table_info(chat_members)")
         cm_cols = {row["name"] for row in await cur_cm.fetchall()}
         if "nickname" not in cm_cols:
@@ -295,6 +321,10 @@ class Database:
         if "last_roulette_at" not in cm_cols:
             await self.conn.execute(
                 "ALTER TABLE chat_members ADD COLUMN last_roulette_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_blackjack_at" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN last_blackjack_at INTEGER NOT NULL DEFAULT 0"
             )
         cur_mar = await self.conn.execute("PRAGMA table_info(marriages)")
         mar_cols = {row["name"] for row in await cur_mar.fetchall()}
@@ -531,6 +561,20 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
+    async def list_all_chat_members(self, chat_id: int) -> list[dict[str, Any]]:
+        """Все зарегистрированные участники беседы (для команды !общий сбор)."""
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.nickname, u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ?
+            ORDER BY cm.last_seen_at DESC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def set_member_fields(self, chat_id: int, user_id: int, **kwargs: Any) -> None:
         valid = {k: v for k, v in kwargs.items() if k in _ALLOWED_MEMBER_FIELDS}
         if not valid:
@@ -751,8 +795,8 @@ class Database:
                 INSERT OR IGNORE INTO ranks (
                     chat_id, level, name, emoji,
                     can_delete, can_mute, can_warn, can_kick, can_ban,
-                    can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes, can_call_all
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chat_id,
@@ -769,6 +813,7 @@ class Database:
                     r["can_manage_ranks"],
                     r["can_pin"],
                     r["can_notes"],
+                    r.get("can_call_all", 0),
                 ),
             )
 
@@ -822,8 +867,8 @@ class Database:
             INSERT INTO ranks (
                 chat_id, level, name, emoji,
                 can_delete, can_mute, can_warn, can_kick, can_ban,
-                can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes, can_call_all
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id, level) DO UPDATE SET
                 name = excluded.name,
                 emoji = excluded.emoji
@@ -843,6 +888,7 @@ class Database:
                 perms["can_manage_ranks"],
                 perms["can_pin"],
                 perms["can_notes"],
+                perms["can_call_all"],
             ),
         )
         await self.conn.commit()

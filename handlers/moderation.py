@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -820,3 +821,81 @@ async def cmd_unlock_chat(message: Message, bot: Bot, db: Database, config: Conf
         await message.reply("🔓 <b>Чат открыт!</b> Все участники снова могут общаться.")
     except TelegramAPIError as exc:
         await message.reply(f"❌ Не удалось открыть чат: <code>{esc(str(exc))}</code>")
+
+
+# ==============================================================================
+# Общий сбор (!общий сбор) — массовое уведомление участников с настройкой по рангам
+# ==============================================================================
+_CALL_ALL_COOLDOWN: dict[int, float] = {}  # chat_id -> monotonic_ts
+_CALL_ALL_COOLDOWN_SEC = 60.0
+_CALL_ALL_BATCH_SIZE = 5  # Telegram отправляет push-уведомление максимум 5 упомянутым на 1 сообщение
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("общий сбор", "сбор", "созвать всех"),
+)
+async def cmd_call_all(
+    message: Message, cmd_args: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """!общий сбор [текст] — уведомить всех участников беседы (право can_call_all настраивается в админ-панели)."""
+    if not message.from_user:
+        return
+
+    if not await has_permission(
+        bot, db, config, message.chat.id, message.from_user.id, "can_call_all"
+    ):
+        await message.reply(
+            "❌ У вашего ранга нет доступа к команде <code>!общий сбор</code>.\n"
+            "<i>Владелец беседы может выдать это право нужному рангу через <code>!панель</code> → «Ранги и права».</i>"
+        )
+        return
+
+    now = time.monotonic()
+    last_call = _CALL_ALL_COOLDOWN.get(message.chat.id, 0.0)
+    if (now - last_call) < _CALL_ALL_COOLDOWN_SEC:
+        rem = int(_CALL_ALL_COOLDOWN_SEC - (now - last_call)) + 1
+        await message.reply(f"⏳ Подождите <b>{rem} сек.</b> перед повторным общим сбором.")
+        return
+
+    members = await db.list_all_chat_members(message.chat.id)
+    targets = [
+        m
+        for m in members
+        if int(m["user_id"]) not in (message.from_user.id, bot.id)
+    ]
+    if not targets:
+        await message.reply("ℹ️ В базе беседы пока нет других участников для оповещения.")
+        return
+
+    _CALL_ALL_COOLDOWN[message.chat.id] = now
+
+    caller_link = user_mention(message.from_user.id, message.from_user.full_name)
+    extra_text = f"\n\n💬 <b>{esc(cmd_args.strip()[:500])}</b>" if cmd_args.strip() else ""
+    reply_target_id = (
+        message.reply_to_message.message_id if message.reply_to_message else message.message_id
+    )
+
+    header_msg = await bot.send_message(
+        chat_id=message.chat.id,
+        text=f"📢 {caller_link} объявил(а) общий сбор! ({len(targets)}){extra_text}",
+        reply_to_message_id=reply_target_id,
+    )
+
+    # Отправляем пачки по 5 реальных упоминаний (невидимый символ \u2060 внутри тега <a>),
+    # чтобы КАЖДЫЙ участник получил push-уведомление, а чат остался чистым и аккуратным!
+    for i in range(0, len(targets), _CALL_ALL_BATCH_SIZE):
+        batch = targets[i : i + _CALL_ALL_BATCH_SIZE]
+        hidden_mentions = "".join(
+            f'<a href="tg://user?id={int(m["user_id"])}">\u2060</a>' for m in batch
+        )
+        try:
+            await bot.send_message(
+                chat_id=message.chat.id,
+                text=f"⬆️ Общий сбор ({len(batch)}){hidden_mentions}",
+                reply_to_message_id=header_msg.message_id,
+            )
+        except TelegramAPIError:
+            break
+        if i + _CALL_ALL_BATCH_SIZE < len(targets):
+            await asyncio.sleep(0.45)
