@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import shutil
 import tempfile
-import wave
 from pathlib import Path
+from urllib.parse import urlencode
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
 _CHUNK_SECONDS = 45
+_SAMPLE_RATE = 16000
+_BYTES_PER_SAMPLE = 2  # 16-bit mono PCM
+_GOOGLE_STT_ENDPOINT = "https://www.google.com/speech-api/v2/recognize"
+_GOOGLE_STT_KEY = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"
 
 
 def _get_ffmpeg_binary() -> str | None:
-    """Найти бинарник ffmpeg: сначала из встроенного wheel imageio-ffmpeg, затем системный PATH."""
+    """Найти бинарник ffmpeg: сначала из imageio-ffmpeg (если установлен), затем системный PATH."""
     try:
         import imageio_ffmpeg  # type: ignore[import-untyped]
 
@@ -56,111 +62,159 @@ async def _transcribe_via_whisper_api(
         return None
 
 
-def _convert_ogg_to_wav_pyav_sync(ogg_path: Path, wav_path: Path) -> bool:
-    """Декодировать Telegram .ogg (Opus) в 16kHz mono 16-bit PCM .wav напрямую через PyAV (без системного ffmpeg)."""
+def _encode_pcm_to_flac_pyav(raw_pcm: bytes, sample_rate: int = _SAMPLE_RATE) -> bytes:
+    """Закодировать 16-bit mono PCM в FLAC в памяти через PyAV (без внешнего бинарника flac!)."""
     import av  # type: ignore[import-untyped]
 
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-    pcm_chunks: list[bytes] = []
+    num_samples = len(raw_pcm) // _BYTES_PER_SAMPLE
+    if num_samples <= 0:
+        return b""
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="flac") as out_container:
+        out_stream = out_container.add_stream("flac", rate=sample_rate)
+        out_stream.layout = "mono"
+
+        # Подаём PCM блоками по 16000 сэмплов (1 сек) для стабильной кодировки в FLAC
+        step_bytes = sample_rate * _BYTES_PER_SAMPLE
+        for offset in range(0, len(raw_pcm), step_bytes):
+            chunk = raw_pcm[offset : offset + step_bytes]
+            samples = len(chunk) // _BYTES_PER_SAMPLE
+            if samples <= 0:
+                continue
+            frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
+            frame.sample_rate = sample_rate
+            frame.planes[0].update(chunk[: samples * _BYTES_PER_SAMPLE])
+            for packet in out_stream.encode(frame):
+                out_container.mux(packet)
+        for packet in out_stream.encode(None):
+            out_container.mux(packet)
+
+    return buf.getvalue()
+
+
+def _ogg_to_flac_chunks_pyav_sync(ogg_path: Path) -> list[bytes]:
+    """Декодировать Telegram .ogg (Opus) в чанки FLAC (16 kHz mono) напрямую через PyAV."""
+    import av  # type: ignore[import-untyped]
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=_SAMPLE_RATE)
+    pcm_parts: list[bytes] = []
 
     with av.open(str(ogg_path)) as container:
         audio_stream = next((s for s in container.streams if s.type == "audio"), None)
         if audio_stream is None:
-            return False
+            return []
         for frame in container.decode(audio_stream):
             for out_frame in resampler.resample(frame):
-                pcm_chunks.append(bytes(out_frame.planes[0]))
+                pcm_parts.append(bytes(out_frame.planes[0]))
         for out_frame in resampler.resample(None):
-            pcm_chunks.append(bytes(out_frame.planes[0]))
+            pcm_parts.append(bytes(out_frame.planes[0]))
 
-    raw_pcm = b"".join(pcm_chunks)
+    raw_pcm = b"".join(pcm_parts)
     if not raw_pcm:
-        return False
+        return []
 
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit PCM
-        wf.setframerate(16000)
-        wf.writeframes(raw_pcm)
-    return wav_path.exists() and wav_path.stat().st_size > 44
+    chunk_bytes = _CHUNK_SECONDS * _SAMPLE_RATE * _BYTES_PER_SAMPLE
+    flac_chunks: list[bytes] = []
+    for offset in range(0, len(raw_pcm), chunk_bytes):
+        part = raw_pcm[offset : offset + chunk_bytes]
+        if len(part) < _SAMPLE_RATE // 10 * _BYTES_PER_SAMPLE:
+            continue
+        flac_data = _encode_pcm_to_flac_pyav(part, _SAMPLE_RATE)
+        if flac_data:
+            flac_chunks.append(flac_data)
+    return flac_chunks
 
 
-async def _convert_ogg_to_wav(ogg_path: Path, wav_path: Path) -> bool:
-    """Конвертировать Telegram .ogg (Opus) в 16kHz mono 16-bit PCM .wav (PyAV -> fallback ffmpeg)."""
-    try:
-        ok = await asyncio.to_thread(_convert_ogg_to_wav_pyav_sync, ogg_path, wav_path)
-        if ok:
-            return True
-    except Exception as exc:
-        logger.debug("PyAV конвертация не удалась, пробую системный ffmpeg: %s", exc)
-
+async def _ogg_to_flac_chunks_ffmpeg(ogg_path: Path) -> list[bytes]:
+    """Запасной вариант: конвертация .ogg -> .flac через системный ffmpeg (если нет PyAV)."""
     ffmpeg = _get_ffmpeg_binary()
     if not ffmpeg:
-        logger.error("Не найден ни PyAV (av), ни системный ffmpeg для декодирования голосовых.")
-        return False
+        return []
 
-    proc = await asyncio.create_subprocess_exec(
-        ffmpeg,
-        "-y",
-        "-i",
-        str(ogg_path),
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(wav_path),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    flac_path: Path | None = None
     try:
-        await asyncio.wait_for(proc.wait(), timeout=20.0)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return False
-    return proc.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 44
-
-
-def _recognize_wav_google_sync(wav_path: Path, language: str = "ru-RU") -> str | None:
-    """Синхронное распознавание WAV (с нарезкой длинных ГС на чанки по 45 сек) через бесплатный Google STT."""
-    import speech_recognition as sr  # type: ignore[import-untyped]
-
-    recognizer = sr.Recognizer()
-    parts: list[str] = []
-
-    with wave.open(str(wav_path), "rb") as wf:
-        framerate = wf.getframerate()
-        total_frames = wf.getnframes()
-        duration_sec = total_frames / float(framerate or 16000)
-
-    if duration_sec <= _CHUNK_SECONDS + 5:
-        with sr.AudioFile(str(wav_path)) as source:
-            audio = recognizer.record(source)
+        with tempfile.NamedTemporaryFile(prefix="sv_voice_", suffix=".flac", delete=False) as tf:
+            flac_path = Path(tf.name)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-y",
+            "-i",
+            str(ogg_path),
+            "-ar",
+            str(_SAMPLE_RATE),
+            "-ac",
+            "1",
+            "-c:a",
+            "flac",
+            str(flac_path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
-            res = recognizer.recognize_google(audio, language=language)
-            if res and res.strip():
-                parts.append(res.strip())
-        except (sr.UnknownValueError, sr.RequestError):
-            pass
-    else:
-        offset = 0.0
-        while offset < duration_sec:
-            with sr.AudioFile(str(wav_path)) as source:
-                audio = recognizer.record(source, offset=offset, duration=_CHUNK_SECONDS)
+            await asyncio.wait_for(proc.wait(), timeout=20.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return []
+        if proc.returncode != 0 or not flac_path.exists():
+            return []
+        data = flac_path.read_bytes()
+        return [data] if data else []
+    finally:
+        if flac_path and flac_path.exists():
             try:
-                res = recognizer.recognize_google(audio, language=language)
-                if res and res.strip():
-                    parts.append(res.strip())
-            except (sr.UnknownValueError, sr.RequestError):
+                flac_path.unlink()
+            except OSError:
                 pass
-            offset += _CHUNK_SECONDS
 
-    joined = " ".join(parts).strip()
-    if not joined:
+
+def parse_google_stt_response(raw_text: str) -> str | None:
+    """Разобрать NDJSON-ответ Google Speech API v2 и вернуть лучший распознанный текст."""
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        results = obj.get("result")
+        if not results:
+            continue
+        for item in results:
+            alts = item.get("alternative") or []
+            if alts:
+                best = max(alts, key=lambda a: float(a.get("confidence", 0.0)))
+                transcript = (best.get("transcript") or "").strip()
+                if transcript:
+                    return transcript
+    return None
+
+
+async def _recognize_flac_chunk_google(
+    session: aiohttp.ClientSession, flac_bytes: bytes, language: str = "ru-RU"
+) -> str | None:
+    """Асинхронно отправить FLAC-чанк в Google Speech API v2 (без внешнего бинарника flac)."""
+    params = urlencode(
+        {
+            "client": "chromium",
+            "lang": language,
+            "key": _GOOGLE_STT_KEY,
+            "pFilter": 0,
+        }
+    )
+    url = f"{_GOOGLE_STT_ENDPOINT}?{params}"
+    headers = {"Content-Type": f"audio/x-flac; rate={_SAMPLE_RATE}"}
+    try:
+        async with session.post(url, data=flac_bytes, headers=headers) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                logger.warning("Google STT вернул HTTP %s: %s", resp.status, body[:200])
+                return None
+            return parse_google_stt_response(body)
+    except Exception as exc:
+        logger.warning("Ошибка сетевого запроса к Google STT: %s", exc)
         return None
-    # Аккуратно делаем первую букву заглавной
-    return joined[0].upper() + joined[1:]
 
 
 async def transcribe_voice_ogg(
@@ -169,10 +223,11 @@ async def transcribe_voice_ogg(
     openai_api_key: str = "",
 ) -> str | None:
     """
-    Расшифровать голосовое сообщение Telegram (.ogg) в русский текст.
-    1. Если указан GROQ_API_KEY / OPENAI_API_KEY — использует Whisper (быстро и с пунктуацией).
-    2. По умолчанию (без каких-либо ключей!) — конвертирует OGG->WAV через встроенный ffmpeg
-       и распознаёт через бесплатный Google Speech Recognition (ru-RU).
+    Расшифровать голосовое сообщение Telegram (.ogg/Opus) в русский текст.
+    1. Если указан GROQ_API_KEY / OPENAI_API_KEY — использует Whisper API.
+    2. По умолчанию (без API-ключей и без внешних бинарников flac/ffmpeg!) —
+       декодирует OGG -> FLAC в памяти через PyAV (или fallback ffmpeg) и
+       распознаёт через асинхронный Google STT (ru-RU).
     """
     if groq_api_key:
         res = await _transcribe_via_whisper_api(
@@ -187,28 +242,38 @@ async def transcribe_voice_ogg(
     if openai_api_key:
         res = await _transcribe_via_whisper_api(
             ogg_path,
-            api_url="https://api.openai.com/v1/audio/transcriptions",
+            api_url="https://api.openai.com/openai/v1/audio/transcriptions",
             api_key=openai_api_key,
             model="whisper-1",
         )
         if res:
             return res
 
-    # Бесплатный режим из коробки (без API-ключей)
-    wav_path: Path | None = None
+    flac_chunks: list[bytes] = []
     try:
-        with tempfile.NamedTemporaryFile(prefix="sv_voice_", suffix=".wav", delete=False) as tf:
-            wav_path = Path(tf.name)
-        converted = await _convert_ogg_to_wav(ogg_path, wav_path)
-        if not converted:
-            return None
-        return await asyncio.to_thread(_recognize_wav_google_sync, wav_path, "ru-RU")
+        flac_chunks = await asyncio.to_thread(_ogg_to_flac_chunks_pyav_sync, ogg_path)
     except Exception as exc:
-        logger.warning("Ошибка расшифровки голосового: %s", exc)
+        logger.warning("PyAV не смог декодировать голосовое (%s), пробую ffmpeg...", exc)
+
+    if not flac_chunks:
+        flac_chunks = await _ogg_to_flac_chunks_ffmpeg(ogg_path)
+
+    if not flac_chunks:
+        logger.error(
+            "Не удалось декодировать голосовое сообщение: убедитесь, что установлен пакет 'av' "
+            "(из requirements.txt) или системный ffmpeg."
+        )
         return None
-    finally:
-        if wav_path and wav_path.exists():
-            try:
-                wav_path.unlink()
-            except OSError:
-                pass
+
+    parts: list[str] = []
+    timeout = aiohttp.ClientTimeout(total=25.0)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for chunk in flac_chunks:
+            text = await _recognize_flac_chunk_google(session, chunk, language="ru-RU")
+            if text:
+                parts.append(text)
+
+    joined = " ".join(parts).strip()
+    if not joined:
+        return None
+    return joined[0].upper() + joined[1:]

@@ -655,7 +655,7 @@ def _build_nicks_list_view(
     for idx, row in enumerate(chunk, start=start_num):
         uid = int(row["user_id"])
         uname = row["full_name"] or f"ID {uid}"
-        lines.append(f"{idx}. <b>{esc(row['nickname'])}</b> — {user_mention(uid, uname)}")
+        lines.append(f"{idx}. <b>{esc(row['nickname'])}</b> — {esc(uname)}")
 
     if total_pages <= 1:
         return "\n".join(lines), None

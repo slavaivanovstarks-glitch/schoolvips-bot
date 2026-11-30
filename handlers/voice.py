@@ -36,7 +36,7 @@ async def on_voice_message(message: Message, bot: Bot, db: Database, config: Con
         return
 
     duration = int(message.voice.duration or 0)
-    if duration <= 0 or duration > MAX_VOICE_DURATION_SEC:
+    if duration > MAX_VOICE_DURATION_SEC:
         return
 
     ogg_path: Path | None = None
@@ -51,13 +51,17 @@ async def on_voice_message(message: Message, bot: Bot, db: Database, config: Con
             openai_api_key=config.openai_api_key,
         )
         if not transcript:
+            logger.info("Голосовое в чате %s не распознано (тишина или ошибка STT).", message.chat.id)
             return
 
-        # Оформление сворачиваемой цитатой прямо ответом на голосовое (как в примере пользователя)
+        # Оформление сворачиваемой цитатой прямо ответом на голосовое
         safe_text = esc(transcript[:3800])
-        await message.reply(f"<blockquote expandable>{safe_text}</blockquote>")
+        try:
+            await message.reply(f"<blockquote expandable>{safe_text}</blockquote>")
+        except TelegramAPIError:
+            await message.reply(f"<blockquote>{safe_text}</blockquote>")
     except TelegramAPIError as exc:
-        logger.debug("Не удалось отправить расшифровку ГС в чат %s: %s", message.chat.id, exc)
+        logger.warning("Не удалось отправить расшифровку ГС в чат %s: %s", message.chat.id, exc)
     except Exception as exc:
         logger.warning("Сбой при обработке голосового сообщения: %s", exc)
     finally:
