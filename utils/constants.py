@@ -339,6 +339,12 @@ ROULETTE_MAX_BET = 100_000
 DEFAULT_BLACKJACK_COOLDOWN = 60    # 60 сек. по умолчанию (настраивается в админ-панели!)
 BLACKJACK_MIN_BET = 10
 BLACKJACK_MAX_BET = 100_000
+DEFAULT_CROCODILE_COOLDOWN = 60  # Кулдаун игры «Крокодил» по умолчанию (настраивается владельцем)
+DEFAULT_MINES_COOLDOWN = 60  # Кулдаун игры «Сапёр» по умолчанию (настраивается владельцем)
+MINES_MIN_BET = 10
+MINES_MAX_BET = 100_000
+DEFAULT_RUSSIAN_ROULETTE_COOLDOWN = 60  # Кулдаун «Русской рулетки» по умолчанию (настраивается владельцем)
+RUSSIAN_ROULETTE_MAX_BET = 100_000
 
 CROCODILE_WORDS: tuple[str, ...] = (
     # CS 1.6 / JailBreak / Гейминг

@@ -38,6 +38,11 @@ _ALLOWED_CHAT_FIELDS = {
     "marriages_enabled",
     "voice_to_text_enabled",
     "blackjack_cooldown",
+    "crocodile_cooldown",
+    "last_crocodile_at",
+    "mines_cooldown",
+    "russian_roulette_cooldown",
+    "last_russian_roulette_at",
 }
 
 _ALLOWED_MEMBER_FIELDS = {
@@ -57,6 +62,7 @@ _ALLOWED_MEMBER_FIELDS = {
     "last_farm_at",
     "last_roulette_at",
     "last_blackjack_at",
+    "last_mines_at",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -130,6 +136,11 @@ class Database:
                 marriages_enabled INTEGER NOT NULL DEFAULT 1,
                 voice_to_text_enabled INTEGER NOT NULL DEFAULT 1,
                 blackjack_cooldown INTEGER NOT NULL DEFAULT 60,
+                crocodile_cooldown INTEGER NOT NULL DEFAULT 60,
+                last_crocodile_at INTEGER NOT NULL DEFAULT 0,
+                mines_cooldown INTEGER NOT NULL DEFAULT 60,
+                russian_roulette_cooldown INTEGER NOT NULL DEFAULT 60,
+                last_russian_roulette_at INTEGER NOT NULL DEFAULT 0,
                 default_servers_seeded INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -164,6 +175,7 @@ class Database:
                 last_farm_at INTEGER NOT NULL DEFAULT 0,
                 last_roulette_at INTEGER NOT NULL DEFAULT 0,
                 last_blackjack_at INTEGER NOT NULL DEFAULT 0,
+                last_mines_at INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -301,6 +313,26 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE chats ADD COLUMN blackjack_cooldown INTEGER NOT NULL DEFAULT 60"
             )
+        if "crocodile_cooldown" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN crocodile_cooldown INTEGER NOT NULL DEFAULT 60"
+            )
+        if "last_crocodile_at" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN last_crocodile_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "mines_cooldown" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN mines_cooldown INTEGER NOT NULL DEFAULT 60"
+            )
+        if "russian_roulette_cooldown" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN russian_roulette_cooldown INTEGER NOT NULL DEFAULT 60"
+            )
+        if "last_russian_roulette_at" not in chat_cols:
+            await self.conn.execute(
+                "ALTER TABLE chats ADD COLUMN last_russian_roulette_at INTEGER NOT NULL DEFAULT 0"
+            )
         cur_ranks = await self.conn.execute("PRAGMA table_info(ranks)")
         rank_cols = {row["name"] for row in await cur_ranks.fetchall()}
         if "can_call_all" not in rank_cols:
@@ -325,6 +357,10 @@ class Database:
         if "last_blackjack_at" not in cm_cols:
             await self.conn.execute(
                 "ALTER TABLE chat_members ADD COLUMN last_blackjack_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_mines_at" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN last_mines_at INTEGER NOT NULL DEFAULT 0"
             )
         cur_mar = await self.conn.execute("PRAGMA table_info(marriages)")
         mar_cols = {row["name"] for row in await cur_mar.fetchall()}

@@ -6,6 +6,7 @@ import asyncio
 import random
 import re
 import secrets
+import time
 from dataclasses import dataclass, field
 
 from aiogram import Bot, F, Router
@@ -18,8 +19,8 @@ from config import Config
 from database.db import Database
 from services.permissions import has_permission, is_chat_owner
 from utils.command_filter import PrefixCommand
-from utils.constants import CROCODILE_WORDS
-from utils.formatting import esc, format_coins, user_mention
+from utils.constants import CROCODILE_WORDS, DEFAULT_CROCODILE_COOLDOWN
+from utils.formatting import esc, format_coins, format_duration_ru, user_mention
 
 router = Router(name="crocodile")
 
@@ -131,12 +132,31 @@ def _cleanup_croc(rd: CrocodileRound) -> None:
     _CROC_BY_ID.pop(rd.round_id, None)
 
 
-async def _croc_timeout_worker(bot: Bot, rd: CrocodileRound) -> None:
+async def _get_croc_cooldown_remaining(db: Database, chat_id: int) -> int:
+    """Вернуть оставшееся время КД для «Крокодила» в секундах (0 — можно запускать)."""
+    chat = await db.ensure_chat(chat_id)
+    cd_sec = max(0, int(chat.get("crocodile_cooldown", DEFAULT_CROCODILE_COOLDOWN)))
+    if cd_sec <= 0:
+        return 0
+    last_ts = int(chat.get("last_crocodile_at", 0))
+    if last_ts <= 0:
+        return 0
+    rem = cd_sec - (int(time.time()) - last_ts)
+    return max(0, rem)
+
+
+async def _mark_croc_cooldown(db: Database, chat_id: int) -> None:
+    """Зафиксировать время завершения раунда «Крокодил» для отсчёта КД."""
+    await db.update_chat_fields(chat_id, last_crocodile_at=int(time.time()))
+
+
+async def _croc_timeout_worker(bot: Bot, db: Database, rd: CrocodileRound) -> None:
     try:
         await asyncio.sleep(CROC_ROUND_SECONDS)
         if rd.finished or _ACTIVE_CROC.get(rd.chat_id) is not rd:
             return
         _cleanup_croc(rd)
+        await _mark_croc_cooldown(db, rd.chat_id)
         try:
             await bot.edit_message_reply_markup(
                 chat_id=rd.chat_id, message_id=rd.message_id, reply_markup=None
@@ -161,7 +181,12 @@ async def _croc_timeout_worker(bot: Bot, rd: CrocodileRound) -> None:
 
 
 async def _start_new_round(
-    bot: Bot, chat_id: int, host_id: int, host_name: str, reply_to_message_id: int | None = None
+    bot: Bot,
+    db: Database,
+    chat_id: int,
+    host_id: int,
+    host_name: str,
+    reply_to_message_id: int | None = None,
 ) -> CrocodileRound:
     rid = secrets.token_hex(4)
     word = pick_random_crocodile_word(chat_id)
@@ -182,7 +207,7 @@ async def _start_new_round(
     rd.message_id = sent.message_id
     _ACTIVE_CROC[chat_id] = rd
     _CROC_BY_ID[rid] = rd
-    rd.timer_task = asyncio.create_task(_croc_timeout_worker(bot, rd), name=f"croc_{rid}")
+    rd.timer_task = asyncio.create_task(_croc_timeout_worker(bot, db, rd), name=f"croc_{rid}")
     return rd
 
 
@@ -213,6 +238,7 @@ async def cmd_stop_crocodile(
 
     word = rd.word
     _cleanup_croc(rd)
+    await _mark_croc_cooldown(db, rd.chat_id)
     try:
         await bot.edit_message_reply_markup(
             chat_id=rd.chat_id, message_id=rd.message_id, reply_markup=None
@@ -243,8 +269,17 @@ async def cmd_start_crocodile(message: Message, bot: Bot, db: Database) -> None:
         )
         return
 
+    rem = await _get_croc_cooldown_remaining(db, message.chat.id)
+    if rem > 0:
+        await message.reply(
+            f"⏳ Перезарядка игры «Крокодил»! Следующий раунд можно запустить через "
+            f"<b>{format_duration_ru(rem)}</b>."
+        )
+        return
+
     await _start_new_round(
         bot,
+        db,
         message.chat.id,
         message.from_user.id,
         message.from_user.full_name,
@@ -270,11 +305,22 @@ async def cb_crocodile(
         if chat_id in _ACTIVE_CROC:
             await callback.answer("🐊 Новый раунд уже запущен!", show_alert=True)
             return
+        chat = await db.ensure_chat(chat_id)
+        if not chat["fun_enabled"]:
+            await callback.answer("ℹ️ Раздел веселья временно отключён владельцем.", show_alert=True)
+            return
+        rem = await _get_croc_cooldown_remaining(db, chat_id)
+        if rem > 0:
+            await callback.answer(
+                f"⏳ Перезарядка «Крокодила»! Подождите {format_duration_ru(rem, compact=True)}.",
+                show_alert=True,
+            )
+            return
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
         except TelegramBadRequest:
             pass
-        await _start_new_round(bot, chat_id, uid, callback.from_user.full_name)
+        await _start_new_round(bot, db, chat_id, uid, callback.from_user.full_name)
         await callback.answer("🎤 Вы стали ведущим! Нажмите «👁 Посмотреть слово».")
         return
 
@@ -345,6 +391,7 @@ async def cb_crocodile(
             return
         word = rd.word
         _cleanup_croc(rd)
+        await _mark_croc_cooldown(db, rd.chat_id)
         try:
             await callback.message.edit_text(
                 f"🛑 Раунд «Крокодил» завершён.\nЗагаданное слово было: <b>{esc(word.upper())}</b>."
@@ -408,6 +455,7 @@ async def on_crocodile_word_guessed(message: Message, bot: Bot, db: Database) ->
     # Угадал другой участник — победа!
     word = rd.word
     _cleanup_croc(rd)
+    await _mark_croc_cooldown(db, rd.chat_id)
     try:
         await bot.edit_message_reply_markup(
             chat_id=rd.chat_id, message_id=rd.message_id, reply_markup=None

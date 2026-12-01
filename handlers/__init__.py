@@ -13,10 +13,12 @@ from handlers import (
     fun,
     mafia,
     marriages,
+    mines,
     moderation,
     pets,
     poker,
     ranks,
+    russian_roulette,
     servers,
     tictactoe,
     voice,
@@ -40,9 +42,11 @@ def register_all_routers(dp: Dispatcher) -> None:
     11. poker — !покер
     12. duel — !дуэль / !дуэль на диглах
     13. blackjack — !блэкджек / !21 (с настраиваемым КД)
-    14. crocodile — !крокодил / !стоп крокодил + проверка угаданных слов
-    15. fun — !кнб, !рулетка, RP-действия, !вероятность, !награда, !ферма
-    16. common — /start, !помощь, !профиль, !топ, !правила, !ник/!ники, !погода, репутация, заметки (catch-all ПОСЛЕДНИЙ!)
+    14. crocodile — !крокодил / !стоп крокодил + проверка угаданных слов (с настраиваемым КД)
+    15. mines — !сапёр <ставка> [мин] (с настраиваемым КД)
+    16. russian_roulette — !русская рулетка / !рр [ставка] (с настраиваемым КД)
+    17. fun — !кнб, !рулетка, RP-действия, !вероятность, !награда, !ферма
+    18. common — /start, !помощь, !профиль, !топ, !правила, !ник/!ники, !погода, репутация, заметки (catch-all ПОСЛЕДНИЙ!)
     """
     dp.include_router(admin_panel.router)
     dp.include_router(mafia.router)
@@ -58,5 +62,7 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(duel.router)
     dp.include_router(blackjack.router)
     dp.include_router(crocodile.router)
+    dp.include_router(mines.router)
+    dp.include_router(russian_roulette.router)
     dp.include_router(fun.router)
     dp.include_router(common.router)

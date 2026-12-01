@@ -32,6 +32,9 @@ from utils.constants import (
     BOT_DISPLAY_NAME,
     CREATOR_RANK_LEVEL,
     DEFAULT_BLACKJACK_COOLDOWN,
+    DEFAULT_CROCODILE_COOLDOWN,
+    DEFAULT_MINES_COOLDOWN,
+    DEFAULT_RUSSIAN_ROULETTE_COOLDOWN,
     MAFIA_ROLES,
     MEMBER_RANK_LEVEL,
     PERMISSION_KEYS,
@@ -67,6 +70,9 @@ class AdminInputStates(StatesGroup):
     set_daily_xp = State()
     set_daily_coins = State()
     set_blackjack_cooldown = State()
+    set_crocodile_cooldown = State()
+    set_mines_cooldown = State()
+    set_rr_cooldown = State()
     restore_db = State()
 
 
@@ -1107,6 +1113,45 @@ async def cb_admin_panel(
                     _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
                 )
                 return
+            elif op == "crccd":
+                cur_crc_cd = max(0, int(chat.get("crocodile_cooldown", DEFAULT_CROCODILE_COOLDOWN)))
+                await state.set_state(AdminInputStates.set_crocodile_cooldown)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"🐊 <b>Кулдаун игры «Крокодил»</b>\n\n"
+                    f"Сейчас: <b>{cur_crc_cd} сек.</b> ({format_duration_ru(cur_crc_cd) if cur_crc_cd > 0 else 'без КД'})\n\n"
+                    f"Введите новый кулдаун между раундами в <b>секундах</b> (от <code>0</code> — без КД, до <code>86400</code>).\n"
+                    f"<i>Примеры: <code>0</code> (выкл), <code>60</code> (1 мин), <code>180</code> (3 мин), <code>300</code> (5 мин).</i>",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
+            elif op == "mncd":
+                cur_mn_cd = max(0, int(chat.get("mines_cooldown", DEFAULT_MINES_COOLDOWN)))
+                await state.set_state(AdminInputStates.set_mines_cooldown)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"💣 <b>Кулдаун игры «Сапёр»</b>\n\n"
+                    f"Сейчас: <b>{cur_mn_cd} сек.</b> ({format_duration_ru(cur_mn_cd) if cur_mn_cd > 0 else 'без КД'})\n\n"
+                    f"Введите новый кулдаун в <b>секундах</b> (от <code>0</code> — без КД, до <code>86400</code>).\n"
+                    f"<i>Примеры: <code>0</code> (выкл), <code>30</code> (30 сек), <code>60</code> (1 мин), <code>300</code> (5 мин).</i>",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
+            elif op == "rrcd":
+                cur_rr_cd = max(0, int(chat.get("russian_roulette_cooldown", DEFAULT_RUSSIAN_ROULETTE_COOLDOWN)))
+                await state.set_state(AdminInputStates.set_rr_cooldown)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"🔫 <b>Кулдаун игры «Русская рулетка»</b>\n\n"
+                    f"Сейчас: <b>{cur_rr_cd} сек.</b> ({format_duration_ru(cur_rr_cd) if cur_rr_cd > 0 else 'без КД'})\n\n"
+                    f"Введите новый кулдаун между партиями в <b>секундах</b> (от <code>0</code> — без КД, до <code>86400</code>).\n"
+                    f"<i>Примеры: <code>0</code> (выкл), <code>60</code> (1 мин), <code>180</code> (3 мин), <code>300</code> (5 мин).</i>",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
 
         chat = await db.ensure_chat(chat_id)
         fun_s = "✅ Вкл" if chat["fun_enabled"] else "❌ Выкл"
@@ -1114,6 +1159,12 @@ async def cb_admin_panel(
         stt_s = "✅ Вкл" if chat.get("voice_to_text_enabled", 1) else "❌ Выкл"
         bj_cd = max(0, int(chat.get("blackjack_cooldown", DEFAULT_BLACKJACK_COOLDOWN)))
         bj_cd_s = format_duration_ru(bj_cd, compact=True) if bj_cd > 0 else "без КД"
+        crc_cd = max(0, int(chat.get("crocodile_cooldown", DEFAULT_CROCODILE_COOLDOWN)))
+        crc_cd_s = format_duration_ru(crc_cd, compact=True) if crc_cd > 0 else "без КД"
+        mn_cd = max(0, int(chat.get("mines_cooldown", DEFAULT_MINES_COOLDOWN)))
+        mn_cd_s = format_duration_ru(mn_cd, compact=True) if mn_cd > 0 else "без КД"
+        rr_cd = max(0, int(chat.get("russian_roulette_cooldown", DEFAULT_RUSSIAN_ROULETTE_COOLDOWN)))
+        rr_cd_s = format_duration_ru(rr_cd, compact=True) if rr_cd > 0 else "без КД"
         w_act = "🔇 Мут (24ч)" if chat["warn_action"] == "mute" else "🔨 Бан"
 
         kb = InlineKeyboardMarkup(
@@ -1126,7 +1177,12 @@ async def cb_admin_panel(
                     InlineKeyboardButton(text=f"🎙 Расшифровка ГС: {stt_s}", callback_data=f"adm:cfg:{chat_id}:stt"),
                 ],
                 [
-                    InlineKeyboardButton(text=f"🃏 КД Блэкджека: {bj_cd_s}", callback_data=f"adm:cfg:{chat_id}:bjcd"),
+                    InlineKeyboardButton(text=f"🃏 КД 21: {bj_cd_s}", callback_data=f"adm:cfg:{chat_id}:bjcd"),
+                    InlineKeyboardButton(text=f"🐊 КД Крокодила: {crc_cd_s}", callback_data=f"adm:cfg:{chat_id}:crccd"),
+                ],
+                [
+                    InlineKeyboardButton(text=f"💣 КД Сапёра: {mn_cd_s}", callback_data=f"adm:cfg:{chat_id}:mncd"),
+                    InlineKeyboardButton(text=f"🔫 КД Рус.рул: {rr_cd_s}", callback_data=f"adm:cfg:{chat_id}:rrcd"),
                 ],
                 [
                     InlineKeyboardButton(text=f"🎁 !награда XP: {chat['daily_xp']}", callback_data=f"adm:cfg:{chat_id}:dxp"),
@@ -1148,6 +1204,9 @@ async def cb_admin_panel(
             f"• 💍 Модуль браков: <b>{mar_s}</b>\n"
             f"• 🎙 Авторасшифровка голосовых (ГС → текст): <b>{stt_s}</b>\n"
             f"• 🃏 КД Блэкджека (21 очко): <b>{bj_cd_s}</b>\n"
+            f"• 🐊 КД Крокодила: <b>{crc_cd_s}</b>\n"
+            f"• 💣 КД Сапёра: <b>{mn_cd_s}</b>\n"
+            f"• 🔫 КД Русской рулетки: <b>{rr_cd_s}</b>\n"
             f"• 🎁 Ежедневная <code>!награда</code>: <b>+{chat['daily_xp']} XP</b> и <b>+{chat['daily_coins']} SV</b>\n"
             f"• ⚠️ Лимит предупреждений: <b>{chat['max_warns']}</b> → <b>{w_act}</b>",
             kb,
@@ -1591,6 +1650,72 @@ async def fsm_set_blackjack_cooldown(
     label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
     text, kb = await _render_home(db, chat_id)
     await message.reply(f"✅ Кулдаун игры «Блэкджек / 21 очко» теперь: {label}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_crocodile_cooldown)
+async def fsm_set_crocodile_cooldown(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= 86400):
+        await message.reply(
+            "❌ Введите целое число секунд от <code>0</code> (без КД) до <code>86400</code> (24 часа), либо <code>!отмена</code>."
+        )
+        return
+    val = int(raw)
+    await db.update_chat_fields(chat_id, crocodile_cooldown=val)
+    await state.clear()
+    label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Кулдаун игры «Крокодил» теперь: {label}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_mines_cooldown)
+async def fsm_set_mines_cooldown(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= 86400):
+        await message.reply(
+            "❌ Введите целое число секунд от <code>0</code> (без КД) до <code>86400</code> (24 часа), либо <code>!отмена</code>."
+        )
+        return
+    val = int(raw)
+    await db.update_chat_fields(chat_id, mines_cooldown=val)
+    await state.clear()
+    label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Кулдаун игры «Сапёр» теперь: {label}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_rr_cooldown)
+async def fsm_set_rr_cooldown(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= 86400):
+        await message.reply(
+            "❌ Введите целое число секунд от <code>0</code> (без КД) до <code>86400</code> (24 часа), либо <code>!отмена</code>."
+        )
+        return
+    val = int(raw)
+    await db.update_chat_fields(chat_id, russian_roulette_cooldown=val)
+    await state.clear()
+    label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Кулдаун игры «Русская рулетка» теперь: {label}.\n\n{text}", reply_markup=kb)
 
 
 @router.message(AdminInputStates.restore_db)
