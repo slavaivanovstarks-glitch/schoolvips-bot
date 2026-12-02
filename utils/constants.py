@@ -498,3 +498,175 @@ MAGIC_BALL_ANSWERS: tuple[str, ...] = (
     "🔴 Весьма сомнительно.",
     "🔴 Шансов меньше, чем выжить без хука!",
 )
+
+# ==============================================================================
+# Кланы SchoolVips (!клан)
+# ==============================================================================
+CLAN_CREATE_COST = 2500
+CLAN_MAX_LEVEL = 10
+CLAN_LEAVE_COOLDOWN = 24 * 3600  # 24ч анти-абуз КД после выхода/распуска клана
+
+# Ключ роли -> (эмодзи, русское название, числовой приоритет)
+CLAN_ROLES: dict[str, tuple[str, str, int]] = {
+    "member": ("👤", "Участник", 1),
+    "officer": ("⭐️", "Офицер", 2),
+    "leader": ("👑", "Глава", 3),
+}
+
+
+def get_clan_max_members(level: int) -> int:
+    """Лимит участников в клане на заданном уровне (1 ур. = 5, макс. 10 ур. = 32)."""
+    return 5 + max(0, level - 1) * 3
+
+
+def get_clan_upgrade_cost(current_level: int) -> int:
+    """Стоимость улучшения клана из казны до следующего уровня (крупный вывод SV)."""
+    return int(round(2500 * (1.55 ** max(1, current_level)) / 100) * 100)
+
+
+def get_clan_farm_bonus_pct(level: int) -> int:
+    """Пассивный бонус к доходу !ферма для участников клана (от 0% на 1 ур. до макс. +27% на 10 ур.)."""
+    return min(27, max(0, (level - 1) * 3))
+
+
+# ==============================================================================
+# Каталог подарков (!подарки, сохраняются в профиле !кто я с указанием дарителя)
+# ==============================================================================
+@dataclass(frozen=True)
+class GiftItem:
+    gift_id: str
+    name: str
+    emoji: str
+    price: int
+    description: str
+
+
+GIFT_CATALOG: dict[str, GiftItem] = {
+    "roses": GiftItem(
+        gift_id="roses",
+        name="Розы",
+        emoji="🌹",
+        price=101,
+        description="Красивый букет роз — приятный знак внимания в беседе.",
+    ),
+    "pizza": GiftItem(
+        gift_id="pizza",
+        name="Пицца",
+        emoji="🍕",
+        price=250,
+        description="Горячая ароматная пицца для лучшего тиммейта на JB!",
+    ),
+    "diamond_ring": GiftItem(
+        gift_id="diamond_ring",
+        name="Кольцо с бриллиантом",
+        emoji="💍",
+        price=2500,
+        description="Роскошное кольцо с сияющим бриллиантом — особый подарок в профиль.",
+    ),
+    "sv_crown": GiftItem(
+        gift_id="sv_crown",
+        name="Корона SchoolVips",
+        emoji="👑",
+        price=10000,
+        description="Легендарная корона проекта SchoolVips — символ элиты беседы!",
+    ),
+}
+
+
+# ==============================================================================
+# Виртуальные бизнесы (!бизнес, !топ бизнесов) с анти-дюп балансом
+# ==============================================================================
+@dataclass(frozen=True)
+class BusinessType:
+    biz_id: str
+    name: str
+    emoji: str
+    price: int
+    base_income: int  # Базовый валовый доход за 1 сбор (раз в 12 часов)
+    description: str
+
+
+BUSINESS_MAX_LEVEL = 10
+BUSINESS_COLLECT_COOLDOWN = 12 * 3600    # Сбор дохода строго раз в 12 часов
+BUSINESS_SELL_COOLDOWN = 24 * 3600       # Анти-абуз: продать/перекупить можно не раньше 24 часов
+BUSINESS_MIN_MESSAGES_TODAY = 3          # Анти-твинк: нужно минимум 3 сообщения сегодня для сбора
+
+BUSINESS_CATALOG: dict[str, BusinessType] = {
+    "buffet": BusinessType(
+        biz_id="buffet",
+        name="Школьный буфет",
+        emoji="🥪",
+        price=500,
+        base_income=65,
+        description="Пирожки и сок на перемене — стабильный стартовый доход.",
+    ),
+    "pc_club": BusinessType(
+        biz_id="pc_club",
+        name="Компьютерный клуб",
+        emoji="🖥",
+        price=1500,
+        base_income=160,
+        description="Ночные катки в CS 1.6 по локалке — популярное место района.",
+    ),
+    "gear_shop": BusinessType(
+        biz_id="gear_shop",
+        name="Магазин девайсов",
+        emoji="🎧",
+        price=4000,
+        base_income=350,
+        description="Игровые мышки, ковры и наушники для точных хедшотов.",
+    ),
+    "cs_server": BusinessType(
+        biz_id="cs_server",
+        name="Свой сервер CS 1.6",
+        emoji="🔫",
+        price=10000,
+        base_income=720,
+        description="Собственный раскрученный сервер с VIP-привилегиями и онлайном 32/32.",
+    ),
+    "esports_arena": BusinessType(
+        biz_id="esports_arena",
+        name="Киберспортивная арена",
+        emoji="🏟",
+        price=25000,
+        base_income=1450,
+        description="Крупные LAN-турниры и тысячи зрителей на трансляциях.",
+    ),
+    "sv_empire": BusinessType(
+        biz_id="sv_empire",
+        name="Империя SchoolVips",
+        emoji="🏰",
+        price=60000,
+        base_income=2800,
+        description="Вершина бизнеса — легендарная сеть серверов и клубов SchoolVips!",
+    ),
+}
+
+
+def calc_business_gross_income(base_income: int, level: int) -> int:
+    """Валовый доход бизнеса до налога (+20% к базе за каждый уровень прокачки)."""
+    return int(round(base_income * (1.0 + 0.20 * max(0, level - 1))))
+
+
+def calc_business_tax_pct(gross_income: int) -> int:
+    """Прогрессивный налог/обслуживание бизнеса (анти-инфляция на высоких уровнях)."""
+    if gross_income <= 400:
+        return 0
+    if gross_income <= 1200:
+        return 8
+    if gross_income <= 2500:
+        return 12
+    return 15
+
+
+def calc_business_net_income(base_income: int, level: int) -> tuple[int, int, int]:
+    """Вернуть (валовый_доход, процент_налога, чистый_доход_на_руки)."""
+    gross = calc_business_gross_income(base_income, level)
+    tax_pct = calc_business_tax_pct(gross)
+    net = max(1, int(round(gross * (100 - tax_pct) / 100.0)))
+    return gross, tax_pct, net
+
+
+def calc_business_upgrade_cost(base_price: int, current_level: int) -> int:
+    """Прогрессивная стоимость улучшения бизнеса до следующего уровня."""
+    return max(250, int(round(base_price * 0.65 * (1.45 ** max(0, current_level - 1)) / 10) * 10))

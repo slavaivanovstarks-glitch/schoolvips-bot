@@ -63,6 +63,8 @@ _ALLOWED_MEMBER_FIELDS = {
     "last_roulette_at",
     "last_blackjack_at",
     "last_mines_at",
+    "last_clan_left_at",
+    "last_business_sold_at",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -176,6 +178,8 @@ class Database:
                 last_roulette_at INTEGER NOT NULL DEFAULT 0,
                 last_blackjack_at INTEGER NOT NULL DEFAULT 0,
                 last_mines_at INTEGER NOT NULL DEFAULT 0,
+                last_clan_left_at INTEGER NOT NULL DEFAULT 0,
+                last_business_sold_at INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -296,6 +300,62 @@ class Database:
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (chat_id, name)
             );
+
+            CREATE TABLE IF NOT EXISTS clans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                name_lower TEXT NOT NULL,
+                tag TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                leader_id INTEGER NOT NULL,
+                level INTEGER NOT NULL DEFAULT 1,
+                treasury INTEGER NOT NULL DEFAULT 0,
+                total_donated INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE (chat_id, name_lower)
+            );
+            CREATE INDEX IF NOT EXISTS idx_clans_chat_lvl
+                ON clans(chat_id, level DESC, treasury DESC, total_donated DESC);
+
+            CREATE TABLE IF NOT EXISTS clan_members (
+                chat_id INTEGER NOT NULL,
+                clan_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                donated INTEGER NOT NULL DEFAULT 0,
+                joined_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id),
+                FOREIGN KEY (clan_id) REFERENCES clans(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_clan_members_clan ON clan_members(clan_id);
+
+            CREATE TABLE IF NOT EXISTS user_gifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                sender_name TEXT NOT NULL DEFAULT '',
+                gift_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_gifts_rec
+                ON user_gifts(chat_id, recipient_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS businesses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                biz_id TEXT NOT NULL,
+                custom_name TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 1,
+                last_collect_at INTEGER NOT NULL,
+                total_earned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE (chat_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_businesses_chat_lvl
+                ON businesses(chat_id, level DESC, total_earned DESC);
             """
         )
         # Безопасная миграция для уже существующих БД
@@ -361,6 +421,14 @@ class Database:
         if "last_mines_at" not in cm_cols:
             await self.conn.execute(
                 "ALTER TABLE chat_members ADD COLUMN last_mines_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_clan_left_at" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN last_clan_left_at INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_business_sold_at" not in cm_cols:
+            await self.conn.execute(
+                "ALTER TABLE chat_members ADD COLUMN last_business_sold_at INTEGER NOT NULL DEFAULT 0"
             )
         cur_mar = await self.conn.execute("PRAGMA table_info(marriages)")
         mar_cols = {row["name"] for row in await cur_mar.fetchall()}
@@ -1551,3 +1619,503 @@ class Database:
             [chat_id, *user_ids],
         )
         await self.conn.commit()
+
+    # ==========================================================================
+    # Кланы (создание, казна без вывода, прокачка, иерархия, анти-дюп)
+    # ==========================================================================
+    async def get_user_clan(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            """
+            SELECT c.*, cm.role AS my_role, cm.donated AS my_donated, cm.joined_at AS my_joined_at
+            FROM clan_members cm
+            JOIN clans c ON c.id = cm.clan_id
+            WHERE cm.chat_id = ? AND cm.user_id = ?
+            """,
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_clan_by_id(self, clan_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM clans WHERE id = ?", (clan_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_clan_members(self, clan_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.*, u.full_name, u.username_display
+            FROM clan_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.clan_id = ?
+            ORDER BY
+                CASE cm.role WHEN 'leader' THEN 3 WHEN 'officer' THEN 2 ELSE 1 END DESC,
+                cm.donated DESC,
+                cm.joined_at ASC
+            """,
+            (clan_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def count_clan_members(self, clan_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM clan_members WHERE clan_id = ?", (clan_id,)
+        )
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+
+    async def create_clan_atomic(
+        self, chat_id: int, leader_id: int, name: str, tag: str, cost: int
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """
+        Атомарно создать клан: проверяет отсутствие членства, уникальность имени
+        и списывает стоимость одной SQL-транзакцией (защита от дюпа/двойного списания).
+        """
+        await self.ensure_member(chat_id, leader_id)
+        if await self.get_user_clan(chat_id, leader_id):
+            return None, "already_in_clan"
+
+        clean_name = name.strip()
+        name_lower = clean_name.lower()
+        cur_dup = await self.conn.execute(
+            "SELECT 1 FROM clans WHERE chat_id = ? AND name_lower = ?",
+            (chat_id, name_lower),
+        )
+        if await cur_dup.fetchone():
+            return None, "name_taken"
+
+        now = int(time.time())
+        try:
+            cur_pay = await self.conn.execute(
+                """
+                UPDATE chat_members
+                SET balance = balance - ?
+                WHERE chat_id = ? AND user_id = ? AND balance >= ?
+                """,
+                (cost, chat_id, leader_id, cost),
+            )
+            if cur_pay.rowcount != 1:
+                await self.conn.rollback()
+                return None, "insufficient_funds"
+
+            cur_ins = await self.conn.execute(
+                """
+                INSERT INTO clans (chat_id, name, name_lower, tag, leader_id, level, treasury, total_donated, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?)
+                """,
+                (chat_id, clean_name, name_lower, tag.strip(), leader_id, now),
+            )
+            clan_id = int(cur_ins.lastrowid)
+            await self.conn.execute(
+                """
+                INSERT INTO clan_members (chat_id, clan_id, user_id, role, donated, joined_at)
+                VALUES (?, ?, ?, 'leader', 0, ?)
+                """,
+                (chat_id, clan_id, leader_id, now),
+            )
+            await self.conn.commit()
+        except aiosqlite.IntegrityError:
+            await self.conn.rollback()
+            return None, "conflict"
+
+        return await self.get_user_clan(chat_id, leader_id), None
+
+    async def add_clan_member(self, chat_id: int, clan_id: int, user_id: int) -> bool:
+        await self.ensure_member(chat_id, user_id)
+        now = int(time.time())
+        try:
+            await self.conn.execute(
+                """
+                INSERT INTO clan_members (chat_id, clan_id, user_id, role, donated, joined_at)
+                VALUES (?, ?, ?, 'member', 0, ?)
+                """,
+                (chat_id, clan_id, user_id, now),
+            )
+            await self.conn.commit()
+            return True
+        except aiosqlite.IntegrityError:
+            await self.conn.rollback()
+            return False
+
+    async def remove_clan_member(self, chat_id: int, clan_id: int, user_id: int) -> bool:
+        now = int(time.time())
+        cur = await self.conn.execute(
+            "DELETE FROM clan_members WHERE chat_id = ? AND clan_id = ? AND user_id = ?",
+            (chat_id, clan_id, user_id),
+        )
+        if cur.rowcount > 0:
+            await self.conn.execute(
+                "UPDATE chat_members SET last_clan_left_at = ? WHERE chat_id = ? AND user_id = ?",
+                (now, chat_id, user_id),
+            )
+            await self.conn.commit()
+            return True
+        return False
+
+    async def set_clan_member_role(
+        self, chat_id: int, clan_id: int, user_id: int, role: str
+    ) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE clan_members SET role = ? WHERE chat_id = ? AND clan_id = ? AND user_id = ?",
+            (role, chat_id, clan_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def transfer_clan_leadership(
+        self, chat_id: int, clan_id: int, old_leader_id: int, new_leader_id: int
+    ) -> bool:
+        cur_check = await self.conn.execute(
+            "SELECT 1 FROM clan_members WHERE chat_id = ? AND clan_id = ? AND user_id = ?",
+            (chat_id, clan_id, new_leader_id),
+        )
+        if not await cur_check.fetchone():
+            return False
+        await self.conn.execute(
+            "UPDATE clan_members SET role = 'officer' WHERE chat_id = ? AND clan_id = ? AND user_id = ?",
+            (chat_id, clan_id, old_leader_id),
+        )
+        await self.conn.execute(
+            "UPDATE clan_members SET role = 'leader' WHERE chat_id = ? AND clan_id = ? AND user_id = ?",
+            (chat_id, clan_id, new_leader_id),
+        )
+        await self.conn.execute(
+            "UPDATE clans SET leader_id = ? WHERE id = ?",
+            (new_leader_id, clan_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def disband_clan(self, chat_id: int, clan_id: int) -> bool:
+        """Распустить клан (казна сгорает — анти-дюп, всем участникам ставится КД 24ч)."""
+        now = int(time.time())
+        members = await self.get_clan_members(clan_id)
+        cur = await self.conn.execute(
+            "DELETE FROM clans WHERE id = ? AND chat_id = ?", (clan_id, chat_id)
+        )
+        if cur.rowcount > 0:
+            for m in members:
+                await self.conn.execute(
+                    "UPDATE chat_members SET last_clan_left_at = ? WHERE chat_id = ? AND user_id = ?",
+                    (now, chat_id, int(m["user_id"])),
+                )
+            await self.conn.commit()
+            return True
+        return False
+
+    async def deposit_clan_treasury_atomic(
+        self, chat_id: int, clan_id: int, user_id: int, amount: int
+    ) -> tuple[bool, int]:
+        """Атомарный взнос в казну клана (БЕЗ возможности обратного вывода — анти-дюп!)."""
+        if amount <= 0:
+            return False, 0
+        await self.ensure_member(chat_id, user_id)
+        cur_pay = await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET balance = balance - ?
+            WHERE chat_id = ? AND user_id = ? AND balance >= ?
+            """,
+            (amount, chat_id, user_id, amount),
+        )
+        if cur_pay.rowcount != 1:
+            await self.conn.rollback()
+            return False, 0
+
+        cur_cm = await self.conn.execute(
+            """
+            UPDATE clan_members
+            SET donated = donated + ?
+            WHERE chat_id = ? AND clan_id = ? AND user_id = ?
+            """,
+            (amount, chat_id, clan_id, user_id),
+        )
+        if cur_cm.rowcount != 1:
+            await self.conn.rollback()
+            return False, 0
+
+        await self.conn.execute(
+            """
+            UPDATE clans
+            SET treasury = treasury + ?, total_donated = total_donated + ?
+            WHERE id = ?
+            """,
+            (amount, amount, clan_id),
+        )
+        await self.conn.commit()
+        clan = await self.get_clan_by_id(clan_id)
+        return True, int(clan["treasury"]) if clan else 0
+
+    async def upgrade_clan_atomic(
+        self, clan_id: int, expected_level: int, cost: int
+    ) -> bool:
+        """Атомарно улучшить уровень клана за счёт казны (защита от двойного клика)."""
+        cur = await self.conn.execute(
+            """
+            UPDATE clans
+            SET level = level + 1, treasury = treasury - ?
+            WHERE id = ? AND level = ? AND treasury >= ?
+            """,
+            (cost, clan_id, expected_level, cost),
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+    async def update_clan_meta(
+        self, clan_id: int, *, tag: str | None = None, description: str | None = None
+    ) -> None:
+        if tag is not None:
+            await self.conn.execute("UPDATE clans SET tag = ? WHERE id = ?", (tag[:8], clan_id))
+        if description is not None:
+            await self.conn.execute(
+                "UPDATE clans SET description = ? WHERE id = ?", (description[:200], clan_id)
+            )
+        await self.conn.commit()
+
+    async def get_top_clans(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT c.*, u.full_name AS leader_name,
+                   (SELECT COUNT(*) FROM clan_members cm WHERE cm.clan_id = c.id) AS members_count
+            FROM clans c
+            LEFT JOIN users u ON u.user_id = c.leader_id
+            WHERE c.chat_id = ?
+            ORDER BY c.level DESC, c.total_donated DESC, c.treasury DESC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Подарки (сохраняются в профиле !кто я с указанием названия и дарителя)
+    # ==========================================================================
+    async def buy_gift_atomic(
+        self,
+        chat_id: int,
+        sender_id: int,
+        sender_name: str,
+        recipient_id: int,
+        gift_id: str,
+        price: int,
+    ) -> tuple[bool, int]:
+        """Атомарно купить подарок за SV и закрепить его в профиле получателя."""
+        await self.ensure_member(chat_id, sender_id)
+        await self.ensure_member(chat_id, recipient_id)
+        cur_pay = await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET balance = balance - ?
+            WHERE chat_id = ? AND user_id = ? AND balance >= ?
+            """,
+            (price, chat_id, sender_id, price),
+        )
+        if cur_pay.rowcount != 1:
+            await self.conn.rollback()
+            m = await self.ensure_member(chat_id, sender_id)
+            return False, int(m["balance"])
+
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO user_gifts (chat_id, recipient_id, sender_id, sender_name, gift_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, recipient_id, sender_id, sender_name.strip(), gift_id, now),
+        )
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, sender_id)
+        return True, int(m["balance"])
+
+    async def get_user_gifts(
+        self, chat_id: int, recipient_id: int, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT g.*, COALESCE(NULLIF(u.full_name, ''), g.sender_name) AS giver_name
+            FROM user_gifts g
+            LEFT JOIN users u ON u.user_id = g.sender_id
+            WHERE g.chat_id = ? AND g.recipient_id = ?
+            ORDER BY g.created_at DESC, g.id DESC
+            LIMIT ?
+            """,
+            (chat_id, recipient_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def count_user_gifts(self, chat_id: int, recipient_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM user_gifts WHERE chat_id = ? AND recipient_id = ?",
+            (chat_id, recipient_id),
+        )
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+
+    # ==========================================================================
+    # Виртуальные бизнесы (покупка, прокачка, сбор дохода, топ, анти-дюп)
+    # ==========================================================================
+    async def get_business(self, chat_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM businesses WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def buy_business_atomic(
+        self, chat_id: int, user_id: int, biz_id: str, price: int, now_ts: int | None = None
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """
+        Атомарно купить бизнес (1 на игрока в беседе).
+        last_collect_at сразу ставится в now_ts — нельзя купить и мгновенно собрать доход!
+        """
+        await self.ensure_member(chat_id, user_id)
+        if await self.get_business(chat_id, user_id):
+            return None, "already_has_business"
+
+        now = now_ts if now_ts is not None else int(time.time())
+        try:
+            cur_pay = await self.conn.execute(
+                """
+                UPDATE chat_members
+                SET balance = balance - ?
+                WHERE chat_id = ? AND user_id = ? AND balance >= ?
+                """,
+                (price, chat_id, user_id, price),
+            )
+            if cur_pay.rowcount != 1:
+                await self.conn.rollback()
+                return None, "insufficient_funds"
+
+            await self.conn.execute(
+                """
+                INSERT INTO businesses (chat_id, user_id, biz_id, custom_name, level, last_collect_at, total_earned, created_at)
+                VALUES (?, ?, ?, '', 1, ?, 0, ?)
+                """,
+                (chat_id, user_id, biz_id, now, now),
+            )
+            await self.conn.commit()
+        except aiosqlite.IntegrityError:
+            await self.conn.rollback()
+            return None, "already_has_business"
+
+        return await self.get_business(chat_id, user_id), None
+
+    async def upgrade_business_atomic(
+        self, chat_id: int, user_id: int, expected_level: int, cost: int
+    ) -> tuple[bool, str | None]:
+        """Атомарная прокачка бизнеса с защитой от двойного нажатия."""
+        cur_pay = await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET balance = balance - ?
+            WHERE chat_id = ? AND user_id = ? AND balance >= ?
+            """,
+            (cost, chat_id, user_id, cost),
+        )
+        if cur_pay.rowcount != 1:
+            await self.conn.rollback()
+            return False, "insufficient_funds"
+
+        cur_up = await self.conn.execute(
+            """
+            UPDATE businesses
+            SET level = level + 1
+            WHERE chat_id = ? AND user_id = ? AND level = ?
+            """,
+            (chat_id, user_id, expected_level),
+        )
+        if cur_up.rowcount != 1:
+            await self.conn.rollback()
+            return False, "conflict"
+
+        await self.conn.commit()
+        return True, None
+
+    async def collect_business_atomic(
+        self,
+        chat_id: int,
+        user_id: int,
+        expected_last_collect_at: int,
+        now_ts: int,
+        net_income: int,
+    ) -> tuple[bool, int]:
+        """
+        Compare-and-swap сбор дохода бизнеса: два одновременных клика
+        НИКОГДА не начислят доход дважды!
+        """
+        cur_upd = await self.conn.execute(
+            """
+            UPDATE businesses
+            SET last_collect_at = ?, total_earned = total_earned + ?
+            WHERE chat_id = ? AND user_id = ? AND last_collect_at = ?
+            """,
+            (now_ts, net_income, chat_id, user_id, expected_last_collect_at),
+        )
+        if cur_upd.rowcount != 1:
+            await self.conn.rollback()
+            return False, 0
+
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = balance + ? WHERE chat_id = ? AND user_id = ?",
+            (net_income, chat_id, user_id),
+        )
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, user_id)
+        return True, int(m["balance"])
+
+    async def sell_business_atomic(
+        self, chat_id: int, user_id: int, refund_amount: int, now_ts: int | None = None
+    ) -> tuple[bool, int]:
+        """Атомарная продажа бизнеса (50% базовой цены, защита от двойной продажи!)."""
+        now = now_ts if now_ts is not None else int(time.time())
+        cur_del = await self.conn.execute(
+            "DELETE FROM businesses WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        if cur_del.rowcount != 1:
+            await self.conn.rollback()
+            return False, 0
+
+        await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET balance = balance + ?, last_business_sold_at = ?
+            WHERE chat_id = ? AND user_id = ?
+            """,
+            (refund_amount, now, chat_id, user_id),
+        )
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, user_id)
+        return True, int(m["balance"])
+
+    async def rename_business(self, chat_id: int, user_id: int, custom_name: str) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE businesses SET custom_name = ? WHERE chat_id = ? AND user_id = ?",
+            (custom_name.strip()[:36], chat_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_top_businesses(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT b.*, u.full_name AS owner_name, u.username_display
+            FROM businesses b
+            LEFT JOIN users u ON u.user_id = b.user_id
+            WHERE b.chat_id = ?
+            """,
+            (chat_id,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        # Сортируем по реальному чистому доходу (и уровню + суммарному заработку)
+        from utils.constants import BUSINESS_CATALOG, calc_business_net_income
+
+        def _sort_key(row: dict[str, Any]) -> tuple[int, int, int]:
+            btype = BUSINESS_CATALOG.get(row["biz_id"])
+            base_inc = btype.base_income if btype else 0
+            _, _, net = calc_business_net_income(base_inc, int(row["level"]))
+            return (net, int(row["level"]), int(row["total_earned"]))
+
+        rows.sort(key=_sort_key, reverse=True)
+        return rows[:limit]

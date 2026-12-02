@@ -18,7 +18,10 @@ from services.weather import fetch_weather
 from utils.command_filter import PrefixCommand
 from utils.constants import (
     BOT_DISPLAY_NAME,
+    BUSINESS_CATALOG,
+    CLAN_ROLES,
     DEFAULT_RULES_TEXT,
+    GIFT_CATALOG,
     MAIN_SERVER_NAME,
     PET_CATALOG,
     REP_COOLDOWN_SECONDS,
@@ -116,6 +119,9 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!кто &lt;текст&gt;</code> / <code>!выбери А или Б</code> / <code>!шар &lt;вопрос&gt;</code> / <code>!кубик</code>\n"
         "• <code>!награда</code> — ежедневная награда (<b>+5 опыта в день</b> + SV-коины)\n"
         "• <code>!ферма</code> — сбор SV-коинов раз в 4 часа • <code>!баланс</code> • <code>!передать</code>\n"
+        "• <code>!клан</code> / <code>!создать клан &lt;имя&gt;</code> (2 500 SV) / <code>!топ кланов</code> — кланы, казна и иерархия\n"
+        "• <code>!подарки</code> / <code>!подарить подарок</code> / <code>!мои подарки</code> — подарки в профиль <code>!кто я</code>\n"
+        "• <code>!бизнесы</code> / <code>!бизнес</code> / <code>!топ бизнесов</code> — виртуальные бизнесы с прокачкой\n"
         "• <code>!питомцы</code> — магазин питомцев • <code>!купить питомца &lt;№&gt;</code>\n"
         "• <code>!питомец</code> — кормить, прокачивать, отправлять на прогулку\n"
         "• <code>!имя питомца &lt;кличка&gt;</code> • <code>!топ питомцев</code>",
@@ -262,6 +268,10 @@ async def cmd_profile(
     rank = await get_effective_rank(bot, db, config, message.chat.id, uid)
     marriage = await db.get_marriage(message.chat.id, uid)
     pet = await db.get_pet(message.chat.id, uid)
+    clan = await db.get_user_clan(message.chat.id, uid)
+    biz = await db.get_business(message.chat.id, uid)
+    gifts = await db.get_user_gifts(message.chat.id, uid, limit=5)
+    gifts_total = await db.count_user_gifts(message.chat.id, uid)
 
     level, cur_xp, need_xp = calculate_level(int(m["xp"]))
     xp_bar = progress_bar(cur_xp, need_xp, length=10)
@@ -288,6 +298,34 @@ async def cmd_profile(
     else:
         pet_line = "🐾 Питомец: <i>нет</i>"
 
+    if clan:
+        c_tag = f"[{esc(clan['tag'])}] " if clan.get("tag") else ""
+        r_em, r_title, _ = CLAN_ROLES.get(clan["my_role"], ("👤", "Участник", 1))
+        clan_line = f"🏴 Клан: <b>{c_tag}{esc(clan['name'])}</b> (ур. {clan['level']} • {r_em} {r_title})\n"
+    else:
+        clan_line = ""
+
+    if biz:
+        btype = BUSINESS_CATALOG.get(biz["biz_id"])
+        b_em = btype.emoji if btype else "🏢"
+        b_title = biz["custom_name"] or (btype.name if btype else biz["biz_id"])
+        biz_line = f"{b_em} Бизнес: <b>{esc(b_title)}</b> (ур. {biz['level']})\n"
+    else:
+        biz_line = ""
+
+    if gifts:
+        g_rows = []
+        for g in gifts:
+            gitem = GIFT_CATALOG.get(g["gift_id"])
+            g_em = gitem.emoji if gitem else "🎁"
+            g_name = gitem.name if gitem else g["gift_id"]
+            giver = esc(g.get("giver_name") or g.get("sender_name") or f"ID {g['sender_id']}")
+            g_rows.append(f"  • {g_em} <b>{esc(g_name)}</b> — от <b>{giver}</b>")
+        extra_g = f"\n  <i>...и ещё {gifts_total - len(gifts)} (все: <code>!мои подарки</code>)</i>" if gifts_total > len(gifts) else ""
+        gifts_block = f"🎁 Подарки ({gifts_total}):\n" + "\n".join(g_rows) + extra_g + "\n"
+    else:
+        gifts_block = "🎁 Подарки: <i>нет</i>\n"
+
     nick_line = f"🏷 Ник: <b>{esc(m['nickname'])}</b>\n" if m.get("nickname") else ""
 
     await message.reply(
@@ -295,12 +333,15 @@ async def cmd_profile(
         f"👤 Имя: {user_mention(uid, m['full_name'] or uname)} (<code>{uid}</code>)\n"
         f"{nick_line}"
         f"🎖 Ранг: {esc(rank['emoji'])} <b>{esc(rank['name'])}</b>\n"
+        f"{clan_line}"
+        f"{biz_line}"
         f"⭐ Уровень: <b>{level}</b> • Опыт: <b>{m['xp']} XP</b>\n"
         f"<code>[{xp_bar}]</code> {cur_xp}/{need_xp} XP\n"
         f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
         f"❤️ Репутация: <b>{m['reputation']}</b>\n"
         f"{marriage_line}\n"
         f"{pet_line}\n"
+        f"{gifts_block}"
         f"🎮 КНБ: побед <b>{m['rps_wins']}</b> / поражений <b>{m['rps_losses']}</b>\n"
         f"💬 Сообщений: <b>{m['messages_today']}</b> сегодня • <b>{m['messages_total']}</b> всего\n"
         f"⚠️ Предупреждения: <b>{m['warns_count']}/{chat['max_warns']}</b>\n"

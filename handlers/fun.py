@@ -23,6 +23,7 @@ from utils.constants import (
     ROULETTE_MAX_BET,
     ROULETTE_MIN_BET,
     RP_ACTIONS,
+    get_clan_farm_bonus_pct,
 )
 from utils.formatting import (
     calculate_level,
@@ -651,13 +652,22 @@ async def cmd_farm(message: Message, db: Database) -> None:
         pet_emoji = species.emoji if species else "🐾"
         pet_line = f"\n{pet_emoji} Бонус питомца ({esc(pet['nickname'])}, ур. {pet['level']}): <b>+{format_coins(pet_bonus)}</b>"
 
-    total = base_reward + pet_bonus
+    clan = await db.get_user_clan(message.chat.id, message.from_user.id)
+    clan_bonus = 0
+    clan_line = ""
+    if clan:
+        pct = get_clan_farm_bonus_pct(int(clan["level"]))
+        if pct > 0:
+            clan_bonus = max(1, int(round(base_reward * pct / 100.0)))
+            clan_line = f"\n🏴 Бонус клана «{esc(clan['name'])}» (+{pct}%): <b>+{format_coins(clan_bonus)}</b>"
+
+    total = base_reward + pet_bonus + clan_bonus
     new_bal = await db.add_balance(message.chat.id, message.from_user.id, total)
     await db.set_member_fields(message.chat.id, message.from_user.id, last_farm_at=now)
 
     await message.reply(
         f"🌾 <b>Сбор дохода на ферме SchoolVips!</b>\n\n"
-        f"💵 Базовый доход: <b>+{format_coins(base_reward)}</b>{pet_line}\n"
+        f"💵 Базовый доход: <b>+{format_coins(base_reward)}</b>{pet_line}{clan_line}\n"
         f"💰 Итого: <b>+{format_coins(total)}</b> (баланс: {format_coins(new_bal)})"
     )
 

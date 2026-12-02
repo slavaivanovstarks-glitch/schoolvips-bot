@@ -7,10 +7,13 @@ from aiogram import Dispatcher
 from handlers import (
     admin_panel,
     blackjack,
+    businesses,
+    clans,
     common,
     crocodile,
     duel,
     fun,
+    gifts,
     mafia,
     marriages,
     mines,
@@ -38,15 +41,18 @@ def register_all_routers(dp: Dispatcher) -> None:
     7. moderation — !кик, !бан, !мут, !удалить, !пред, !снять пред, !общий сбор
     8. marriages — !брак, !браки, !развод, !брачная ночь, !родить, !ребёнок
     9. pets — !питомцы, !питомец, !купить питомца
-    10. tictactoe — !крестики / !крестики нолики
-    11. poker — !покер
-    12. duel — !дуэль / !дуэль на диглах
-    13. blackjack — !блэкджек / !21 (с настраиваемым КД)
-    14. crocodile — !крокодил / !стоп крокодил + проверка угаданных слов (с настраиваемым КД)
-    15. mines — !сапёр <ставка> [мин] (с настраиваемым КД)
-    16. russian_roulette — !русская рулетка / !рр [ставка] (с настраиваемым КД)
-    17. fun — !кнб, !рулетка, RP-действия, !вероятность, !награда, !ферма
-    18. common — /start, !помощь, !профиль, !топ, !правила, !ник/!ники, !погода, репутация, заметки (catch-all ПОСЛЕДНИЙ!)
+    10. clans — !клан, !создать клан, !топ кланов
+    11. gifts — !подарки, !подарить подарок, !мои подарки (ДО fun, чтобы не пересекалось с RP !подарить)
+    12. businesses — !бизнесы, !бизнес, !топ бизнесов
+    13. tictactoe — !крестики / !крестики нолики
+    14. poker — !покер
+    15. duel — !дуэль / !дуэль на диглах
+    16. blackjack — !блэкджек / !21 (с настраиваемым КД)
+    17. crocodile — !крокодил / !стоп крокодил + проверка угаданных слов (с настраиваемым КД)
+    18. mines — !сапёр <ставка> [мин] (с настраиваемым КД)
+    19. russian_roulette — !русская рулетка / !рр [ставка] (с настраиваемым КД)
+    20. fun — !кнб, !рулетка, RP-действия, !вероятность, !награда, !ферма
+    21. common — /start, !помощь, !профиль, !топ, !правила, !ник/!ники, !погода, репутация, заметки (catch-all ПОСЛЕДНИЙ!)
     """
     dp.include_router(admin_panel.router)
     dp.include_router(mafia.router)
@@ -57,6 +63,9 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(moderation.router)
     dp.include_router(marriages.router)
     dp.include_router(pets.router)
+    dp.include_router(clans.router)
+    dp.include_router(gifts.router)
+    dp.include_router(businesses.router)
     dp.include_router(tictactoe.router)
     dp.include_router(poker.router)
     dp.include_router(duel.router)
