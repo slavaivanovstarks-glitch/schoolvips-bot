@@ -43,6 +43,18 @@ _ALLOWED_CHAT_FIELDS = {
     "mines_cooldown",
     "russian_roulette_cooldown",
     "last_russian_roulette_at",
+    "riot_cooldown",
+    "last_riot_at",
+    "riot_reward",
+    "anti_ad_enabled",
+    "anti_ad_action",
+    "anti_ad_mute_seconds",
+    "anti_ad_whitelist",
+    "stopwords_enabled",
+    "stopwords_action",
+    "stopwords_mute_seconds",
+    "automod_exempt_rank",
+    "log_chat_id",
 }
 
 _ALLOWED_MEMBER_FIELDS = {
@@ -143,6 +155,18 @@ class Database:
                 mines_cooldown INTEGER NOT NULL DEFAULT 60,
                 russian_roulette_cooldown INTEGER NOT NULL DEFAULT 60,
                 last_russian_roulette_at INTEGER NOT NULL DEFAULT 0,
+                riot_cooldown INTEGER NOT NULL DEFAULT 1800,
+                last_riot_at INTEGER NOT NULL DEFAULT 0,
+                riot_reward INTEGER NOT NULL DEFAULT 250,
+                anti_ad_enabled INTEGER NOT NULL DEFAULT 0,
+                anti_ad_action TEXT NOT NULL DEFAULT 'delete',
+                anti_ad_mute_seconds INTEGER NOT NULL DEFAULT 900,
+                anti_ad_whitelist TEXT NOT NULL DEFAULT '',
+                stopwords_enabled INTEGER NOT NULL DEFAULT 0,
+                stopwords_action TEXT NOT NULL DEFAULT 'delete',
+                stopwords_mute_seconds INTEGER NOT NULL DEFAULT 900,
+                automod_exempt_rank INTEGER NOT NULL DEFAULT 1,
+                log_chat_id INTEGER DEFAULT NULL,
                 default_servers_seeded INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -356,6 +380,40 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_businesses_chat_lvl
                 ON businesses(chat_id, level DESC, total_earned DESC);
+
+            CREATE TABLE IF NOT EXISTS court_preset_roles (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role_key TEXT NOT NULL,
+                set_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                skin_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_inv_owner
+                ON user_inventory(chat_id, user_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS chat_stopwords (
+                chat_id INTEGER NOT NULL,
+                word TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, word)
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_log_recipients (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
             """
         )
         # Безопасная миграция для уже существующих БД
@@ -393,6 +451,25 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE chats ADD COLUMN last_russian_roulette_at INTEGER NOT NULL DEFAULT 0"
             )
+        new_chat_migrations = (
+            ("riot_cooldown", "INTEGER NOT NULL DEFAULT 1800"),
+            ("last_riot_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("riot_reward", "INTEGER NOT NULL DEFAULT 250"),
+            ("anti_ad_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("anti_ad_action", "TEXT NOT NULL DEFAULT 'delete'"),
+            ("anti_ad_mute_seconds", "INTEGER NOT NULL DEFAULT 900"),
+            ("anti_ad_whitelist", "TEXT NOT NULL DEFAULT ''"),
+            ("stopwords_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("stopwords_action", "TEXT NOT NULL DEFAULT 'delete'"),
+            ("stopwords_mute_seconds", "INTEGER NOT NULL DEFAULT 900"),
+            ("automod_exempt_rank", "INTEGER NOT NULL DEFAULT 1"),
+            ("log_chat_id", "INTEGER DEFAULT NULL"),
+        )
+        for col_name, col_ddl in new_chat_migrations:
+            if col_name not in chat_cols:
+                await self.conn.execute(
+                    f"ALTER TABLE chats ADD COLUMN {col_name} {col_ddl}"
+                )
         cur_ranks = await self.conn.execute("PRAGMA table_info(ranks)")
         rank_cols = {row["name"] for row in await cur_ranks.fetchall()}
         if "can_call_all" not in rank_cols:
@@ -2119,3 +2196,324 @@ class Database:
 
         rows.sort(key=_sort_key, reverse=True)
         return rows[:limit]
+
+    # ==========================================================================
+    # Предварительная выдача ролей в игре «Суд SchoolVips»
+    # ==========================================================================
+    async def set_court_preset_role(
+        self, chat_id: int, user_id: int, role_key: str, set_by: int
+    ) -> None:
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO court_preset_roles (chat_id, user_id, role_key, set_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                role_key = excluded.role_key,
+                set_by = excluded.set_by,
+                created_at = excluded.created_at
+            """,
+            (chat_id, user_id, role_key, set_by, now),
+        )
+        await self.conn.commit()
+
+    async def delete_court_preset_role(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM court_preset_roles WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_court_preset_roles(self, chat_id: int) -> dict[int, str]:
+        cur = await self.conn.execute(
+            "SELECT user_id, role_key FROM court_preset_roles WHERE chat_id = ?",
+            (chat_id,),
+        )
+        return {int(r["user_id"]): str(r["role_key"]) for r in await cur.fetchall()}
+
+    async def list_court_preset_roles_detailed(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cp.*, u.full_name, u.username_display
+            FROM court_preset_roles cp
+            LEFT JOIN users u ON u.user_id = cp.user_id
+            WHERE cp.chat_id = ?
+            ORDER BY cp.created_at DESC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def clear_court_preset_roles_for_users(self, chat_id: int, user_ids: list[int]) -> None:
+        if not user_ids:
+            return
+        placeholders = ",".join("?" for _ in user_ids)
+        await self.conn.execute(
+            f"DELETE FROM court_preset_roles WHERE chat_id = ? AND user_id IN ({placeholders})",
+            [chat_id, *user_ids],
+        )
+        await self.conn.commit()
+
+    # ==========================================================================
+    # Кейсы CS 1.6 и Инвентарь скинов (атомарное открытие и продажа — анти-дюп!)
+    # ==========================================================================
+    async def open_case_atomic(
+        self, chat_id: int, user_id: int, price: int, skin_id: str
+    ) -> tuple[int | None, int]:
+        """Атомарно списать 250 SV и выдать выпавший скин в инвентарь. Возвращает (inv_item_id, balance)."""
+        await self.ensure_member(chat_id, user_id)
+        cur_pay = await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET balance = balance - ?
+            WHERE chat_id = ? AND user_id = ? AND balance >= ?
+            """,
+            (price, chat_id, user_id, price),
+        )
+        if cur_pay.rowcount != 1:
+            await self.conn.rollback()
+            m = await self.ensure_member(chat_id, user_id)
+            return None, int(m["balance"])
+
+        now = int(time.time())
+        cur_ins = await self.conn.execute(
+            """
+            INSERT INTO user_inventory (chat_id, user_id, skin_id, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (chat_id, user_id, skin_id, now),
+        )
+        item_id = int(cur_ins.lastrowid)
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, user_id)
+        return item_id, int(m["balance"])
+
+    async def get_user_inventory(
+        self, chat_id: int, user_id: int
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM user_inventory
+            WHERE chat_id = ? AND user_id = ?
+            ORDER BY created_at DESC, id DESC
+            """,
+            (chat_id, user_id),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        from utils.constants import CASE_SKINS_BY_ID, SKIN_RARITIES
+
+        def _inv_key(r: dict[str, Any]) -> tuple[int, int, int]:
+            sk = CASE_SKINS_BY_ID.get(r["skin_id"])
+            if not sk:
+                return (0, 0, int(r["id"]))
+            r_order = SKIN_RARITIES.get(sk.rarity, ("", "", 0, 0.0))[2]
+            return (r_order, sk.sell_price, int(r["id"]))
+
+        rows.sort(key=_inv_key, reverse=True)
+        return rows
+
+    async def get_user_best_skin(self, chat_id: int, user_id: int) -> tuple[dict[str, Any] | None, int]:
+        inv = await self.get_user_inventory(chat_id, user_id)
+        return (inv[0] if inv else None), len(inv)
+
+    async def sell_inventory_item_atomic(
+        self, chat_id: int, user_id: int, item_id: int
+    ) -> tuple[bool, str | None, int, int]:
+        """Атомарно продать 1 скин по его ID. Возвращает (ok, skin_id, sell_price, new_balance)."""
+        from utils.constants import CASE_SKINS_BY_ID
+
+        cur_sel = await self.conn.execute(
+            "SELECT skin_id FROM user_inventory WHERE id = ? AND chat_id = ? AND user_id = ?",
+            (item_id, chat_id, user_id),
+        )
+        row = await cur_sel.fetchone()
+        if not row:
+            return False, None, 0, 0
+        skin_id = str(row["skin_id"])
+        skin = CASE_SKINS_BY_ID.get(skin_id)
+        price = skin.sell_price if skin else 50
+
+        cur_del = await self.conn.execute(
+            "DELETE FROM user_inventory WHERE id = ? AND chat_id = ? AND user_id = ?",
+            (item_id, chat_id, user_id),
+        )
+        if cur_del.rowcount != 1:
+            await self.conn.rollback()
+            return False, None, 0, 0
+
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = balance + ? WHERE chat_id = ? AND user_id = ?",
+            (price, chat_id, user_id),
+        )
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, user_id)
+        return True, skin_id, price, int(m["balance"])
+
+    async def sell_inventory_by_rarities_atomic(
+        self, chat_id: int, user_id: int, rarities: set[str]
+    ) -> tuple[int, int, int]:
+        """Атомарно продать все скины указанных редкостей. Возвращает (count, total_sv, new_balance)."""
+        from utils.constants import CASE_SKINS_BY_ID
+
+        inv = await self.get_user_inventory(chat_id, user_id)
+        to_sell = [
+            r for r in inv
+            if (sk := CASE_SKINS_BY_ID.get(r["skin_id"])) is not None and sk.rarity in rarities
+        ]
+        if not to_sell:
+            m = await self.ensure_member(chat_id, user_id)
+            return 0, 0, int(m["balance"])
+
+        ids = [int(r["id"]) for r in to_sell]
+        placeholders = ",".join("?" for _ in ids)
+        cur_del = await self.conn.execute(
+            f"DELETE FROM user_inventory WHERE chat_id = ? AND user_id = ? AND id IN ({placeholders})",
+            [chat_id, user_id, *ids],
+        )
+        deleted = cur_del.rowcount
+        if deleted != len(ids):
+            await self.conn.rollback()
+            m = await self.ensure_member(chat_id, user_id)
+            return 0, 0, int(m["balance"])
+
+        total_sv = sum(CASE_SKINS_BY_ID[r["skin_id"]].sell_price for r in to_sell)
+        await self.conn.execute(
+            "UPDATE chat_members SET balance = balance + ? WHERE chat_id = ? AND user_id = ?",
+            (total_sv, chat_id, user_id),
+        )
+        await self.conn.commit()
+        m = await self.ensure_member(chat_id, user_id)
+        return deleted, total_sv, int(m["balance"])
+
+    # ==========================================================================
+    # Стоп-слова автомодерации
+    # ==========================================================================
+    async def list_stopwords(self, chat_id: int) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT word FROM chat_stopwords WHERE chat_id = ? ORDER BY word ASC",
+            (chat_id,),
+        )
+        return [str(r["word"]) for r in await cur.fetchall()]
+
+    async def add_stopwords(self, chat_id: int, words: list[str], added_by: int) -> int:
+        now = int(time.time())
+        added = 0
+        for raw in words:
+            w = raw.strip().lower().replace("ё", "е")
+            if not w or len(w) > 64:
+                continue
+            cur = await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_stopwords (chat_id, word, added_by, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, w, added_by, now),
+            )
+            if cur.rowcount > 0:
+                added += 1
+        await self.conn.commit()
+        return added
+
+    async def remove_stopword(self, chat_id: int, word: str) -> bool:
+        w = word.strip().lower().replace("ё", "е")
+        cur = await self.conn.execute(
+            "DELETE FROM chat_stopwords WHERE chat_id = ? AND word = ?",
+            (chat_id, w),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def clear_stopwords(self, chat_id: int) -> int:
+        cur = await self.conn.execute(
+            "DELETE FROM chat_stopwords WHERE chat_id = ?", (chat_id,)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    # ==========================================================================
+    # Получатели логов администрации в ЛС (admin_log_recipients)
+    # ==========================================================================
+    async def list_admin_log_recipients(self, chat_id: int) -> list[int]:
+        cur = await self.conn.execute(
+            "SELECT user_id FROM admin_log_recipients WHERE chat_id = ? ORDER BY added_at ASC",
+            (chat_id,),
+        )
+        return [int(r["user_id"]) for r in await cur.fetchall()]
+
+    async def list_admin_log_recipients_detailed(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT r.*, u.full_name, u.username_display, cm.nickname, cm.rank_level
+            FROM admin_log_recipients r
+            LEFT JOIN users u ON u.user_id = r.user_id
+            LEFT JOIN chat_members cm ON cm.chat_id = r.chat_id AND cm.user_id = r.user_id
+            WHERE r.chat_id = ?
+            ORDER BY r.added_at ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def toggle_admin_log_recipient(self, chat_id: int, user_id: int) -> bool:
+        """Переключить отправку логов в ЛС для выбранного админа. Возвращает True если включено."""
+        cur = await self.conn.execute(
+            "DELETE FROM admin_log_recipients WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        if cur.rowcount > 0:
+            await self.conn.commit()
+            return False
+        await self.conn.execute(
+            "INSERT INTO admin_log_recipients (chat_id, user_id, added_at) VALUES (?, ?, ?)",
+            (chat_id, user_id, int(time.time())),
+        )
+        await self.conn.commit()
+        return True
+
+    async def add_admin_log_recipient(self, chat_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "INSERT OR IGNORE INTO admin_log_recipients (chat_id, user_id, added_at) VALUES (?, ?, ?)",
+            (chat_id, user_id, int(time.time())),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def list_chat_staff_candidates(
+        self, chat_id: int, owner_ids: set[int] | None = None
+    ) -> list[dict[str, Any]]:
+        """Список персонала беседы (ранг >= 1 + владелец) для удобного выбора в меню логов."""
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.rank_level, cm.nickname, u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.rank_level >= 1
+            ORDER BY cm.rank_level DESC, u.full_name ASC
+            """,
+            (chat_id,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        seen = {int(r["user_id"]) for r in rows}
+
+        chat = await self.ensure_chat(chat_id)
+        extra_ids: list[int] = []
+        if chat.get("owner_id"):
+            extra_ids.append(int(chat["owner_id"]))
+        if owner_ids:
+            extra_ids.extend(owner_ids)
+        for uid in extra_ids:
+            if uid not in seen:
+                seen.add(uid)
+                m = await self.get_member_with_user(chat_id, uid)
+                rows.insert(
+                    0,
+                    {
+                        "user_id": uid,
+                        "rank_level": CREATOR_RANK_LEVEL,
+                        "nickname": m.get("nickname"),
+                        "full_name": m.get("full_name") or f"Владелец {uid}",
+                        "username_display": m.get("username_display"),
+                    },
+                )
+        return rows

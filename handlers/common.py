@@ -19,12 +19,14 @@ from utils.command_filter import PrefixCommand
 from utils.constants import (
     BOT_DISPLAY_NAME,
     BUSINESS_CATALOG,
+    CASE_SKINS_BY_ID,
     CLAN_ROLES,
     DEFAULT_RULES_TEXT,
     GIFT_CATALOG,
     MAIN_SERVER_NAME,
     PET_CATALOG,
     REP_COOLDOWN_SECONDS,
+    SKIN_RARITIES,
     get_marriage_tier,
 )
 from utils.formatting import (
@@ -111,6 +113,9 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!сапёр &lt;ставка&gt; [мин]</code> — Сапёр 4×4 на SV с растущим множителем\n"
         "• <code>!русская рулетка [ставка]</code> / <code>!рр [ставка]</code> — Русская рулетка для 2–6 игроков\n"
         "• <code>!крокодил</code> / <code>!стоп крокодил</code> — объясни загаданное случайное слово чату\n"
+        "• <code>!бунт</code> / <code>!стоп бунт</code> — кооперативный ивент «Бунт на зоне!» против Саймона\n"
+        "• <code>!суд</code> / <code>!стоп суд</code> — ролевая игра «Суд SchoolVips» с ролями и присяжными\n"
+        "• <code>!кейсы</code> / <code>!кейс</code> (250 SV) / <code>!инвентарь</code> — кейсы CS 1.6 и скины\n"
         "• <code>!мафия</code> / <code>!стоп мафия</code> — полноценная Мафия с секретными ролями в ЛС и ночной тишиной\n"
         "• <code>!покер [ставка]</code> — Техасский Холдем (1 победитель забирает весь банк SV!)\n"
         "• <code>!рулетка &lt;ставка&gt; [красное|черное|зеленое|0-36]</code> — рулетка на SV (КД 1 мин.)\n"
@@ -179,7 +184,7 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
         await message.reply(text, reply_markup=kb)
         return
 
-    # Поддержка deep-link /start mafia_<chat_id> для мгновенной записи в игру Мафия
+    # Поддержка deep-link /start mafia_<chat_id> и /start court_<chat_id>
     if message.text and message.from_user:
         parts = message.text.strip().split(maxsplit=1)
         if len(parts) == 2 and parts[1].startswith("mafia_"):
@@ -188,6 +193,14 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
                 from handlers.mafia import join_mafia_from_deeplink
 
                 res = await join_mafia_from_deeplink(bot, db, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
+        if len(parts) == 2 and parts[1].startswith("court_"):
+            raw_cid = parts[1][6:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.court import join_court_from_deeplink
+
+                res = await join_court_from_deeplink(bot, db, int(raw_cid), message.from_user)
                 await message.reply(res)
                 return
 
@@ -272,6 +285,7 @@ async def cmd_profile(
     biz = await db.get_business(message.chat.id, uid)
     gifts = await db.get_user_gifts(message.chat.id, uid, limit=5)
     gifts_total = await db.count_user_gifts(message.chat.id, uid)
+    best_skin_row, inv_total = await db.get_user_best_skin(message.chat.id, uid)
 
     level, cur_xp, need_xp = calculate_level(int(m["xp"]))
     xp_bar = progress_bar(cur_xp, need_xp, length=10)
@@ -326,6 +340,12 @@ async def cmd_profile(
     else:
         gifts_block = "🎁 Подарки: <i>нет</i>\n"
 
+    if best_skin_row and (bsk := CASE_SKINS_BY_ID.get(best_skin_row["skin_id"])):
+        bsk_em = SKIN_RARITIES.get(bsk.rarity, ("⚪", "", 1, 0.0))[0]
+        inv_line = f"🎒 Инвентарь ({inv_total}): лучший скин — {bsk_em} <b>{esc(bsk.name)}</b>\n"
+    else:
+        inv_line = ""
+
     nick_line = f"🏷 Ник: <b>{esc(m['nickname'])}</b>\n" if m.get("nickname") else ""
 
     await message.reply(
@@ -341,6 +361,7 @@ async def cmd_profile(
         f"❤️ Репутация: <b>{m['reputation']}</b>\n"
         f"{marriage_line}\n"
         f"{pet_line}\n"
+        f"{inv_line}"
         f"{gifts_block}"
         f"🎮 КНБ: побед <b>{m['rps_wins']}</b> / поражений <b>{m['rps_losses']}</b>\n"
         f"💬 Сообщений: <b>{m['messages_today']}</b> сегодня • <b>{m['messages_total']}</b> всего\n"

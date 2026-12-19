@@ -13,6 +13,7 @@ from aiogram.types import ChatPermissions, Message
 
 from config import Config
 from database.db import Database
+from services.admin_log import send_moderation_log
 from services.permissions import can_act_on_target, has_permission
 from services.scheduler import restore_user_chat_permissions
 from services.target_resolver import resolve_target_user
@@ -125,6 +126,17 @@ async def cmd_kick(
         f"🛡 Модератор: {user_mention(message.from_user.id, message.from_user.full_name)}\n"
         f"📄 Причина: <i>{esc(reason_text)}</i>"
     )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label="👢 Кик",
+        reason=reason_text,
+    )
 
 
 @router.message(
@@ -215,6 +227,19 @@ async def cmd_ban(
         f"⏱ Срок: <b>{duration_label}</b>{until_line}\n"
         f"📄 Причина: <i>{esc(reason_text)}</i>"
     )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label="🔨 Бан",
+        duration_seconds=duration_sec,
+        permanent=(duration_sec is None),
+        reason=reason_text,
+    )
 
 
 @router.message(
@@ -263,6 +288,16 @@ async def cmd_unban(
 
     await message.reply(
         f"✅ Пользователь {user_mention(target.user_id, target.full_name)} <b>разбанен</b>!"
+    )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label="✅ Разбан",
     )
 
 
@@ -363,6 +398,18 @@ async def cmd_mute(
         f"⏳ До: <code>{format_datetime(expires_at)}</code>\n"
         f"📄 Причина: <i>{esc(reason_text)}</i>"
     )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label="🔇 Мут",
+        duration_seconds=duration_sec,
+        reason=reason_text,
+    )
 
 
 @router.message(
@@ -407,6 +454,16 @@ async def cmd_unmute(
     await message.reply(
         f"🔊 С участника {user_mention(target.user_id, target.full_name)} <b>снят мут</b>! Он снова может писать."
     )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label="🔊 Размут",
+    )
 
 
 @router.message(
@@ -448,6 +505,17 @@ async def cmd_delete_message(
         await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
     except TelegramAPIError:
         pass
+    if target_msg.from_user:
+        await send_moderation_log(
+            bot,
+            db,
+            message.chat.id,
+            admin_id=message.from_user.id,
+            admin_name=message.from_user.full_name,
+            target_id=target_msg.from_user.id,
+            target_name=target_msg.from_user.full_name,
+            action_label="🗑 Удаление сообщения",
+        )
 
 
 @router.message(
@@ -550,6 +618,16 @@ async def cmd_unwarn(
         f"✅ С {user_mention(target.user_id, target.full_name)} снято предупреждение. "
         f"Текущее количество: <b>{new_warns}/{chat['max_warns']}</b>."
     )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label=f"♻️ Снятие предупреждения ({new_warns}/{chat['max_warns']})",
+    )
 
 
 @router.message(
@@ -650,6 +728,19 @@ async def cmd_warn(
             f"👤 Нарушитель: {user_mention(target.user_id, target.full_name)}\n"
             f"📄 Причина: <i>{esc(reason_text)}</i>{auto_note}"
         )
+        await send_moderation_log(
+            bot,
+            db,
+            message.chat.id,
+            admin_id=message.from_user.id,
+            admin_name=message.from_user.full_name,
+            target_id=target.user_id,
+            target_name=target.full_name,
+            action_label=f"⚠️ Предупреждение ({max_warns}/{max_warns} → автонаказание)",
+            duration_seconds=(None if auto_action == "ban" else mute_sec),
+            permanent=(auto_action == "ban"),
+            reason=reason_text,
+        )
         return
 
     await db.set_member_fields(message.chat.id, target.user_id, warns_count=new_warns)
@@ -658,6 +749,17 @@ async def cmd_warn(
         f"👤 Нарушитель: {user_mention(target.user_id, target.full_name)}\n"
         f"🛡 Модератор: {user_mention(message.from_user.id, message.from_user.full_name)}\n"
         f"📄 Причина: <i>{esc(reason_text)}</i>"
+    )
+    await send_moderation_log(
+        bot,
+        db,
+        message.chat.id,
+        admin_id=message.from_user.id,
+        admin_name=message.from_user.full_name,
+        target_id=target.user_id,
+        target_name=target.full_name,
+        action_label=f"⚠️ Предупреждение ({new_warns}/{max_warns})",
+        reason=reason_text,
     )
 
 

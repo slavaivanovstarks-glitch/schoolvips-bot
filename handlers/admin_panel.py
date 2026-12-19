@@ -24,16 +24,22 @@ from aiogram.types import (
 from config import Config
 from database.db import Database
 from services.a2s import parse_server_address, query_cs16_server
+from services.admin_log import send_moderation_log
 from services.permissions import get_effective_rank, is_chat_owner
 from services.scheduler import restore_user_chat_permissions
 from services.target_resolver import resolve_target_user
 from utils.command_filter import PrefixCommand
 from utils.constants import (
+    AUTOMOD_ACTION_LABELS,
+    AUTOMOD_ACTIONS,
     BOT_DISPLAY_NAME,
+    COURT_ROLES,
     CREATOR_RANK_LEVEL,
     DEFAULT_BLACKJACK_COOLDOWN,
     DEFAULT_CROCODILE_COOLDOWN,
     DEFAULT_MINES_COOLDOWN,
+    DEFAULT_RIOT_COOLDOWN,
+    DEFAULT_RIOT_REWARD,
     DEFAULT_RUSSIAN_ROULETTE_COOLDOWN,
     MAFIA_ROLES,
     MEMBER_RANK_LEVEL,
@@ -73,6 +79,12 @@ class AdminInputStates(StatesGroup):
     set_crocodile_cooldown = State()
     set_mines_cooldown = State()
     set_rr_cooldown = State()
+    set_riot_cooldown = State()
+    set_riot_reward = State()
+    set_ad_whitelist = State()
+    add_stopwords = State()
+    set_log_chat = State()
+    add_log_recipient = State()
     restore_db = State()
 
 
@@ -130,7 +142,12 @@ async def _render_home(db: Database, chat_id: int) -> tuple[str, InlineKeyboardM
                 InlineKeyboardButton(text="⚙️ Настройки бота", callback_data=f"adm:cfg:{chat_id}"),
             ],
             [
-                InlineKeyboardButton(text="🎭 Мафия: предвыдача ролей", callback_data=f"adm:mafia:{chat_id}"),
+                InlineKeyboardButton(text="🎭 Мафия: роли", callback_data=f"adm:mafia:{chat_id}"),
+                InlineKeyboardButton(text="⚖️ Суд: роли", callback_data=f"adm:court:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🛡 Автомодерация", callback_data=f"adm:amod:{chat_id}"),
+                InlineKeyboardButton(text="📋 Логи админов", callback_data=f"adm:logs:{chat_id}"),
             ],
             [
                 InlineKeyboardButton(text="💾 Бэкап БД", callback_data=f"adm:backup:{chat_id}"),
@@ -216,6 +233,14 @@ async def _render_user_card(
         else "Случайно"
     )
 
+    c_presets = await db.get_court_preset_roles(chat_id)
+    c_key = c_presets.get(uid)
+    c_role_str = (
+        f"{COURT_ROLES[c_key].emoji} {esc(COURT_ROLES[c_key].name)}"
+        if c_key and c_key in COURT_ROLES
+        else "Случайно"
+    )
+
     text = (
         f"👤 <b>Карточка участника (Админ-панель)</b>\n\n"
         f"🪪 Имя: {user_mention(uid, name)} (<code>{uid}</code>)\n"
@@ -225,6 +250,7 @@ async def _render_user_card(
         f"🐾 Питомец: <b>{pet_str}</b>\n"
         f"💍 Брак: {mar_str}\n"
         f"🎭 Роль в след. Мафии: <b>{pre_role_str}</b>\n"
+        f"⚖️ Роль в след. Суде: <b>{c_role_str}</b>\n"
         f"❤️ Репутация: <b>{m['reputation']}</b> • ⚠️ Преды: <b>{m['warns_count']}/{chat['max_warns']}</b>"
     )
 
@@ -243,7 +269,8 @@ async def _render_user_card(
                 InlineKeyboardButton(text="🛡 Модерация", callback_data=f"adm:umod:{chat_id}:{uid}"),
             ],
             [
-                InlineKeyboardButton(text="🎭 Предвыдать роль в Мафии", callback_data=f"adm:umaf:{chat_id}:{uid}"),
+                InlineKeyboardButton(text="🎭 Роль в Мафии", callback_data=f"adm:umaf:{chat_id}:{uid}"),
+                InlineKeyboardButton(text="⚖️ Роль в Суде", callback_data=f"adm:ucrt:{chat_id}:{uid}"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ К участникам", callback_data=f"adm:users:{chat_id}:0"),
@@ -1152,6 +1179,32 @@ async def cb_admin_panel(
                     _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
                 )
                 return
+            elif op == "rtcd":
+                cur_rt_cd = max(0, int(chat.get("riot_cooldown", DEFAULT_RIOT_COOLDOWN)))
+                await state.set_state(AdminInputStates.set_riot_cooldown)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"🚨 <b>Общий КД ивента «Бунт на зоне»</b>\n\n"
+                    f"Сейчас: <b>{cur_rt_cd} сек.</b> ({format_duration_ru(cur_rt_cd) if cur_rt_cd > 0 else 'без КД'})\n"
+                    f"<i>КД распространяется на ВСЮ беседу сразу после запуска !бунт.</i>\n\n"
+                    f"Введите новый кулдаун в <b>секундах</b> (от <code>0</code> до <code>86400</code>).\n"
+                    f"<i>Примеры: <code>600</code> (10 мин), <code>1800</code> (30 мин), <code>3600</code> (1 час).</i>",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
+            elif op == "rtrew":
+                cur_rt_rew = max(0, int(chat.get("riot_reward", DEFAULT_RIOT_REWARD)))
+                await state.set_state(AdminInputStates.set_riot_reward)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"💰 <b>Награда за победу в «Бунте на зоне»</b>\n\n"
+                    f"Сейчас: <b>{format_coins(cur_rt_rew)}</b> каждому участнику при победе.\n\n"
+                    f"Введите новую награду в <b>SV-коинах</b> (от <code>0</code> до <code>100000</code>):",
+                    _cancel_kb(chat_id, f"adm:cfg:{chat_id}"),
+                )
+                return
 
         chat = await db.ensure_chat(chat_id)
         fun_s = "✅ Вкл" if chat["fun_enabled"] else "❌ Выкл"
@@ -1165,6 +1218,9 @@ async def cb_admin_panel(
         mn_cd_s = format_duration_ru(mn_cd, compact=True) if mn_cd > 0 else "без КД"
         rr_cd = max(0, int(chat.get("russian_roulette_cooldown", DEFAULT_RUSSIAN_ROULETTE_COOLDOWN)))
         rr_cd_s = format_duration_ru(rr_cd, compact=True) if rr_cd > 0 else "без КД"
+        rt_cd = max(0, int(chat.get("riot_cooldown", DEFAULT_RIOT_COOLDOWN)))
+        rt_cd_s = format_duration_ru(rt_cd, compact=True) if rt_cd > 0 else "без КД"
+        rt_rew = max(0, int(chat.get("riot_reward", DEFAULT_RIOT_REWARD)))
         w_act = "🔇 Мут (24ч)" if chat["warn_action"] == "mute" else "🔨 Бан"
 
         kb = InlineKeyboardMarkup(
@@ -1183,6 +1239,10 @@ async def cb_admin_panel(
                 [
                     InlineKeyboardButton(text=f"💣 КД Сапёра: {mn_cd_s}", callback_data=f"adm:cfg:{chat_id}:mncd"),
                     InlineKeyboardButton(text=f"🔫 КД Рус.рул: {rr_cd_s}", callback_data=f"adm:cfg:{chat_id}:rrcd"),
+                ],
+                [
+                    InlineKeyboardButton(text=f"🚨 КД Бунта: {rt_cd_s}", callback_data=f"adm:cfg:{chat_id}:rtcd"),
+                    InlineKeyboardButton(text=f"💰 Приз Бунта: {rt_rew} SV", callback_data=f"adm:cfg:{chat_id}:rtrew"),
                 ],
                 [
                     InlineKeyboardButton(text=f"🎁 !награда XP: {chat['daily_xp']}", callback_data=f"adm:cfg:{chat_id}:dxp"),
@@ -1207,6 +1267,7 @@ async def cb_admin_panel(
             f"• 🐊 КД Крокодила: <b>{crc_cd_s}</b>\n"
             f"• 💣 КД Сапёра: <b>{mn_cd_s}</b>\n"
             f"• 🔫 КД Русской рулетки: <b>{rr_cd_s}</b>\n"
+            f"• 🚨 КД Бунта (общий): <b>{rt_cd_s}</b> • Приз: <b>{format_coins(rt_rew)}</b>\n"
             f"• 🎁 Ежедневная <code>!награда</code>: <b>+{chat['daily_xp']} XP</b> и <b>+{chat['daily_coins']} SV</b>\n"
             f"• ⚠️ Лимит предупреждений: <b>{chat['max_warns']}</b> → <b>{w_act}</b>",
             kb,
@@ -1299,6 +1360,346 @@ async def cb_admin_panel(
                 ])
         rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
         await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+
+    # ----- Предвыдача роли в Суде SchoolVips конкретному участнику -----
+    if section == "ucrt" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            role_choice = parts[4]
+            if role_choice == "clear":
+                await db.delete_court_preset_role(chat_id, uid)
+                await callback.answer("Предвыдача роли в Суде сброшена ♻️")
+            elif role_choice in COURT_ROLES:
+                await db.set_court_preset_role(chat_id, uid, role_choice, callback.from_user.id)
+                r_info = COURT_ROLES[role_choice]
+                await callback.answer(f"Назначена роль в Суде: {r_info.emoji} {r_info.name} ✅")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        presets = await db.get_court_preset_roles(chat_id)
+        cur_key = presets.get(uid)
+        cur_str = (
+            f"{COURT_ROLES[cur_key].emoji} <b>{esc(COURT_ROLES[cur_key].name)}</b>"
+            if cur_key and cur_key in COURT_ROLES
+            else "<i>Случайно (не задана)</i>"
+        )
+        rows = []
+        pair = []
+        for rk, rinfo in COURT_ROLES.items():
+            mark = "✅ " if cur_key == rk else ""
+            pair.append(
+                InlineKeyboardButton(
+                    text=f"{mark}{rinfo.emoji} {rinfo.name}",
+                    callback_data=f"adm:ucrt:{chat_id}:{uid}:{rk}",
+                )
+            )
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+        if cur_key:
+            rows.append([
+                InlineKeyboardButton(
+                    text="♻️ Сбросить предвыдачу (случайная роль)",
+                    callback_data=f"adm:ucrt:{chat_id}:{uid}:clear",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+        await _safe_edit(
+            callback,
+            f"⚖️ <b>Предвыдача роли в Суде SchoolVips — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущая предвыдача: {cur_str}\n\n"
+            f"<i>Участник гарантированно получит выбранную роль на ближайшем заседании <code>!суд</code>, "
+            f"если присоединится к нему (после старта предвыдача сбрасывается).</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Обзор всех предвыданных ролей Суда SchoolVips -----
+    if section == "court":
+        if len(parts) == 5 and parts[3] == "del":
+            await db.delete_court_preset_role(chat_id, int(parts[4]))
+            await callback.answer("Предвыдача удалена 🗑")
+
+        detailed = await db.list_court_preset_roles_detailed(chat_id)
+        lines = [
+            "⚖️ <b>Суд SchoolVips — Предварительная выдача ролей</b>\n",
+            "Здесь отображаются роли, заранее назначенные вами на ближайшее заседание <code>!суд</code>:\n",
+        ]
+        rows = [
+            [InlineKeyboardButton(text="👤 Выбрать участника для выдачи роли", callback_data=f"adm:users:{chat_id}:0")]
+        ]
+        if not detailed:
+            lines.append("<i>Сейчас предвыданных ролей нет — все роли раздаются случайно.</i>")
+        else:
+            for item in detailed:
+                uid = int(item["user_id"])
+                uname = item["full_name"] or f"ID {uid}"
+                rk = item["role_key"]
+                rinfo = COURT_ROLES.get(rk)
+                rlabel = f"{rinfo.emoji} {rinfo.name}" if rinfo else rk
+                lines.append(f"• {user_mention(uid, uname)} → <b>{esc(rlabel)}</b>")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"🗑 Снять ({uname[:18]}: {rlabel})",
+                        callback_data=f"adm:court:{chat_id}:del:{uid}",
+                    )
+                ])
+        rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+        await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+
+    # ----- Автомодерация: Анти-реклама и Стоп-слова -----
+    if section == "amod":
+        chat = await db.ensure_chat(chat_id)
+        if len(parts) >= 4:
+            op = parts[3]
+            if op == "ad":
+                await db.update_chat_fields(chat_id, anti_ad_enabled=0 if chat.get("anti_ad_enabled") else 1)
+                await callback.answer("Анти-реклама обновлена ✅")
+            elif op == "adact":
+                cur_a = str(chat.get("anti_ad_action") or "delete")
+                nxt = AUTOMOD_ACTIONS[(AUTOMOD_ACTIONS.index(cur_a) + 1) % len(AUTOMOD_ACTIONS)] if cur_a in AUTOMOD_ACTIONS else "delete"
+                await db.update_chat_fields(chat_id, anti_ad_action=nxt)
+                await callback.answer(f"Действие: {AUTOMOD_ACTION_LABELS[nxt]}")
+            elif op == "adwl":
+                cur_wl = str(chat.get("anti_ad_whitelist") or "").strip() or "пусто"
+                await state.set_state(AdminInputStates.set_ad_whitelist)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    f"✅ <b>Белый список ссылок (Анти-реклама)</b>\n\n"
+                    f"Сейчас разрешены: <code>{esc(cur_wl)}</code>\n\n"
+                    f"Отправьте разрешённые домены/каналы через запятую или пробел "
+                    f"(например: <code>schoolvips, t.me/schoolvips</code>).\n"
+                    f"Отправьте <code>-</code> чтобы очистить белый список.",
+                    _cancel_kb(chat_id, f"adm:amod:{chat_id}"),
+                )
+                return
+            elif op == "sw":
+                await db.update_chat_fields(chat_id, stopwords_enabled=0 if chat.get("stopwords_enabled") else 1)
+                await callback.answer("Фильтр стоп-слов обновлён ✅")
+            elif op == "swact":
+                cur_a = str(chat.get("stopwords_action") or "delete")
+                nxt = AUTOMOD_ACTIONS[(AUTOMOD_ACTIONS.index(cur_a) + 1) % len(AUTOMOD_ACTIONS)] if cur_a in AUTOMOD_ACTIONS else "delete"
+                await db.update_chat_fields(chat_id, stopwords_action=nxt)
+                await callback.answer(f"Действие: {AUTOMOD_ACTION_LABELS[nxt]}")
+            elif op == "swadd":
+                await state.set_state(AdminInputStates.add_stopwords)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "🤬 <b>Добавление стоп-слов</b>\n\n"
+                    "Отправьте запрещённые слова или фразы через запятую или с новой строки.\n"
+                    "<i>Подсказка: звёздочка в конце (<code>казин*</code>) ловит все однокоренные слова!</i>",
+                    _cancel_kb(chat_id, f"adm:amod:{chat_id}"),
+                )
+                return
+            elif op == "swdel" and len(parts) == 5 and parts[4].isdigit():
+                words = await db.list_stopwords(chat_id)
+                idx_w = int(parts[4])
+                if 0 <= idx_w < len(words):
+                    await db.remove_stopword(chat_id, words[idx_w])
+                    await callback.answer(f"Удалено: {words[idx_w]} 🗑")
+                op = "swlist"
+            elif op == "swclr":
+                await db.clear_stopwords(chat_id)
+                await callback.answer("Все стоп-слова очищены 🗑")
+                op = "swlist"
+            elif op == "exinc":
+                cur_ex = int(chat.get("automod_exempt_rank", 1))
+                await db.update_chat_fields(chat_id, automod_exempt_rank=min(CREATOR_RANK_LEVEL, cur_ex + 1))
+                await callback.answer("Порог иммунитета увеличен ✅")
+            elif op == "exdec":
+                cur_ex = int(chat.get("automod_exempt_rank", 1))
+                await db.update_chat_fields(chat_id, automod_exempt_rank=max(1, cur_ex - 1))
+                await callback.answer("Порог иммунитета уменьшен ✅")
+
+            if op == "swlist":
+                words = await db.list_stopwords(chat_id)
+                lines = [f"🤬 <b>Список стоп-слов беседы ({len(words)}):</b>\n"]
+                rows = [
+                    [InlineKeyboardButton(text="➕ Добавить стоп-слова", callback_data=f"adm:amod:{chat_id}:swadd")]
+                ]
+                if not words:
+                    lines.append("<i>Список пуст.</i>")
+                else:
+                    lines.append(", ".join(f"<code>{esc(w)}</code>" for w in words[:40]))
+                    pair = []
+                    for i, w in enumerate(words[:16]):
+                        pair.append(
+                            InlineKeyboardButton(text=f"🗑 {w[:18]}", callback_data=f"adm:amod:{chat_id}:swdel:{i}")
+                        )
+                        if len(pair) == 2:
+                            rows.append(pair)
+                            pair = []
+                    if pair:
+                        rows.append(pair)
+                    rows.append([InlineKeyboardButton(text="💥 Очистить все стоп-слова", callback_data=f"adm:amod:{chat_id}:swclr")])
+                rows.append([InlineKeyboardButton(text="⬅️ Назад в Автомодерацию", callback_data=f"adm:amod:{chat_id}")])
+                await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+                return
+
+        chat = await db.ensure_chat(chat_id)
+        words = await db.list_stopwords(chat_id)
+        ad_s = "✅ Вкл" if chat.get("anti_ad_enabled") else "❌ Выкл"
+        ad_act = AUTOMOD_ACTION_LABELS.get(str(chat.get("anti_ad_action") or "delete"), "🗑 Только удалить")
+        wl = str(chat.get("anti_ad_whitelist") or "").strip() or "не задан"
+        sw_s = "✅ Вкл" if chat.get("stopwords_enabled") else "❌ Выкл"
+        sw_act = AUTOMOD_ACTION_LABELS.get(str(chat.get("stopwords_action") or "delete"), "🗑 Только удалить")
+        ex_lvl = int(chat.get("automod_exempt_rank", 1))
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"🚫 Анти-реклама: {ad_s}", callback_data=f"adm:amod:{chat_id}:ad")],
+                [
+                    InlineKeyboardButton(text=f"⚖️ Реклама: {ad_act}", callback_data=f"adm:amod:{chat_id}:adact"),
+                    InlineKeyboardButton(text="✅ Белый список", callback_data=f"adm:amod:{chat_id}:adwl"),
+                ],
+                [InlineKeyboardButton(text=f"🤬 Стоп-слова ({len(words)}): {sw_s}", callback_data=f"adm:amod:{chat_id}:sw")],
+                [
+                    InlineKeyboardButton(text=f"⚖️ Слова: {sw_act}", callback_data=f"adm:amod:{chat_id}:swact"),
+                    InlineKeyboardButton(text="📋 Управление словами", callback_data=f"adm:amod:{chat_id}:swlist"),
+                ],
+                [
+                    InlineKeyboardButton(text="➖ Иммун.", callback_data=f"adm:amod:{chat_id}:exdec"),
+                    InlineKeyboardButton(text=f"🎖 Иммунитет с ранга [{ex_lvl}]", callback_data=f"adm:amod:{chat_id}"),
+                    InlineKeyboardButton(text="➕ Иммун.", callback_data=f"adm:amod:{chat_id}:exinc"),
+                ],
+                [InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")],
+            ]
+        )
+        await _safe_edit(
+            callback,
+            f"🛡 <b>Автомодерация: Анти-реклама и Стоп-слова</b>\n\n"
+            f"• 🚫 Анти-реклама (ссылки/каналы): <b>{ad_s}</b>\n"
+            f"  └ Действие: <b>{ad_act}</b>\n"
+            f"  └ Белый список: <code>{esc(wl)}</code>\n"
+            f"• 🤬 Фильтр стоп-слов: <b>{sw_s}</b> (слов в базе: <b>{len(words)}</b>)\n"
+            f"  └ Действие: <b>{sw_act}</b>\n"
+            f"• 🎖 Иммунитет: от ранга <b>[{ex_lvl}]</b> и выше (владелец всегда с иммунитетом)",
+            kb,
+        )
+        return
+
+    # ----- Лог-канал администрации и выбор админов для логов в ЛС -----
+    if section == "logs":
+        chat = await db.ensure_chat(chat_id)
+        if len(parts) == 4:
+            op = parts[3]
+            if op == "setch":
+                await state.set_state(AdminInputStates.set_log_chat)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "📢 <b>Настройка лог-канала / лог-чата</b>\n\n"
+                    "Добавьте бота администратором в ваш закрытый лог-канал (или админ-чат) "
+                    "и отправьте сюда его числовой <code>ID</code> (например: <code>-1001234567890</code>).\n"
+                    "Чтобы отключить лог-канал, отправьте <code>0</code>.",
+                    _cancel_kb(chat_id, f"adm:logs:{chat_id}"),
+                )
+                return
+            if op == "clrch":
+                await db.update_chat_fields(chat_id, log_chat_id=None)
+                await callback.answer("Лог-канал отвязан 🗑")
+            elif op == "test":
+                await send_moderation_log(
+                    bot,
+                    db,
+                    chat_id,
+                    admin_id=callback.from_user.id,
+                    admin_name=callback.from_user.full_name,
+                    target_id=callback.from_user.id,
+                    target_name=callback.from_user.full_name,
+                    action_label="🧪 Тестовый лог администрации",
+                    duration_seconds=900,
+                    reason="Проверка доставки логов в канал и ЛС",
+                )
+                await callback.answer("✅ Тестовый лог отправлен в канал и выбранным админам!", show_alert=True)
+
+        chat = await db.ensure_chat(chat_id)
+        log_ch = chat.get("log_chat_id")
+        ch_str = f"<code>{log_ch}</code> ✅" if log_ch else "<i>не задан</i>"
+        recs = await db.list_admin_log_recipients_detailed(chat_id)
+        if recs:
+            rec_lines = "\n".join(
+                f"  • {esc(r.get('nickname') or r.get('full_name') or str(r['user_id']))} (<code>{r['user_id']}</code>)"
+                for r in recs
+            )
+        else:
+            rec_lines = "  <i>Никто не выбран</i>"
+
+        rows = [
+            [InlineKeyboardButton(text="📢 Задать ID лог-канала/чата", callback_data=f"adm:logs:{chat_id}:setch")],
+            [InlineKeyboardButton(text=f"👥 Выбрать админов для логов в ЛС ({len(recs)})", callback_data=f"adm:logdm:{chat_id}")],
+        ]
+        if log_ch:
+            rows.append([InlineKeyboardButton(text="❌ Отвязать лог-канал", callback_data=f"adm:logs:{chat_id}:clrch")])
+        if log_ch or recs:
+            rows.append([InlineKeyboardButton(text="🧪 Отправить тестовый лог", callback_data=f"adm:logs:{chat_id}:test")])
+        rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+
+        await _safe_edit(
+            callback,
+            f"📋 <b>Лог-канал и уведомления администрации</b>\n\n"
+            f"• 📢 Лог-канал / чат: {ch_str}\n"
+            f"• 📩 Получают логи в ЛС от бота (<b>{len(recs)}</b>):\n{rec_lines}\n\n"
+            f"<i>В каждый лог попадают: ник и ID админа, ник и ID нарушителя, вид наказания, срок, причина и время (МСК). "
+            f"Чтобы получать логи в ЛС, админ должен предварительно написать боту <code>/start</code>.</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    if section == "logdm":
+        if len(parts) == 4 and parts[3] == "add":
+            await state.set_state(AdminInputStates.add_log_recipient)
+            await state.update_data(adm_chat_id=chat_id)
+            await _safe_edit(
+                callback,
+                "➕ <b>Добавить получателя логов в ЛС</b>\n\n"
+                "Отправьте <code>@username</code> или числовой <code>Telegram ID</code> администратора:",
+                _cancel_kb(chat_id, f"adm:logdm:{chat_id}"),
+            )
+            return
+        if len(parts) == 5 and parts[3] == "tog" and parts[4].isdigit():
+            enabled = await db.toggle_admin_log_recipient(chat_id, int(parts[4]))
+            await callback.answer("Логи в ЛС включены ✅" if enabled else "Логи в ЛС отключены ❌")
+
+        active_ids = set(await db.list_admin_log_recipients(chat_id))
+        staff = await db.list_chat_staff_candidates(chat_id, config.owner_ids)
+        # Добавляем также вручную добавленных получателей, даже если у них ранг 0
+        known_ids = {int(s["user_id"]) for s in staff}
+        for uid in active_ids:
+            if uid not in known_ids:
+                m = await db.get_member_with_user(chat_id, uid)
+                staff.append({
+                    "user_id": uid,
+                    "rank_level": int(m.get("rank_level", 0)),
+                    "nickname": m.get("nickname"),
+                    "full_name": m.get("full_name") or f"ID {uid}",
+                })
+
+        rows = []
+        for s in staff[:20]:
+            suid = int(s["user_id"])
+            mark = "✅" if suid in active_ids else "❌"
+            label = (s.get("nickname") or s.get("full_name") or f"ID {suid}")[:22]
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{mark} {label} [{s.get('rank_level', 0)}] ({suid})",
+                    callback_data=f"adm:logdm:{chat_id}:tog:{suid}",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="➕ Добавить по @username / ID", callback_data=f"adm:logdm:{chat_id}:add")])
+        rows.append([InlineKeyboardButton(text="⬅️ Назад к логам", callback_data=f"adm:logs:{chat_id}")])
+
+        await _safe_edit(
+            callback,
+            "👥 <b>Кому отправлять логи наказаний в ЛС?</b>\n\n"
+            "Нажимайте на администраторов ниже, чтобы включить (✅) или отключить (❌) рассылку логов в личку:",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
         return
 
     # ----- Бэкап SQLite базы данных -----
@@ -1716,6 +2117,141 @@ async def fsm_set_rr_cooldown(
     label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
     text, kb = await _render_home(db, chat_id)
     await message.reply(f"✅ Кулдаун игры «Русская рулетка» теперь: {label}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_riot_cooldown)
+async def fsm_set_riot_cooldown(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= 86400):
+        await message.reply(
+            "❌ Введите целое число секунд от <code>0</code> (без КД) до <code>86400</code> (24 часа), либо <code>!отмена</code>."
+        )
+        return
+    val = int(raw)
+    await db.update_chat_fields(chat_id, riot_cooldown=val)
+    await state.clear()
+    label = f"<b>{format_duration_ru(val)}</b> ({val} сек.)" if val > 0 else "<b>выключен (без КД)</b>"
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Общий КД ивента «Бунт на зоне» теперь: {label}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_riot_reward)
+async def fsm_set_riot_reward(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= 100_000):
+        await message.reply("❌ Введите целое число SV от <code>0</code> до <code>100000</code>, либо <code>!отмена</code>.")
+        return
+    val = int(raw)
+    await db.update_chat_fields(chat_id, riot_reward=val)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(
+        f"✅ Награда за победу в «Бунте на зоне» теперь: <b>{format_coins(val)}</b> каждому участнику.\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(AdminInputStates.set_ad_whitelist)
+async def fsm_set_ad_whitelist(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    new_val = "" if raw in ("-", "очистить", "clear") else raw[:500]
+    await db.update_chat_fields(chat_id, anti_ad_whitelist=new_val)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    msg_info = "Белый список ссылок очищен." if not new_val else f"Белый список ссылок обновлён: <code>{esc(new_val)}</code>"
+    await message.reply(f"✅ {msg_info}\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.add_stopwords)
+async def fsm_add_stopwords(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text or not message.from_user:
+        return
+    chat_id, _ = res
+    import re as _re
+
+    words = [w.strip() for w in _re.split(r"[,;\n]+", message.text) if w.strip()]
+    added = await db.add_stopwords(chat_id, words, message.from_user.id)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"✅ Добавлено новых стоп-слов: <b>{added}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_log_chat)
+async def fsm_set_log_chat(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if raw == "0":
+        await db.update_chat_fields(chat_id, log_chat_id=None)
+        await state.clear()
+        text, kb = await _render_home(db, chat_id)
+        await message.reply(f"✅ Лог-канал отключён.\n\n{text}", reply_markup=kb)
+        return
+    if not raw.lstrip("-").isdigit():
+        await message.reply("❌ Укажите числовой ID канала/чата (например: <code>-1001234567890</code>) или <code>0</code>.")
+        return
+    target_log_id = int(raw)
+    await db.update_chat_fields(chat_id, log_chat_id=target_log_id)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(
+        f"✅ Лог-канал установлен: <code>{target_log_id}</code>!\n"
+        f"<i>Убедитесь, что бот добавлен туда администратором.</i>\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(AdminInputStates.add_log_recipient)
+async def fsm_add_log_recipient(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    q = message.text.strip()
+    uid: int | None = None
+    if q.isdigit():
+        uid = int(q)
+    else:
+        user = await db.find_user_by_username(q)
+        if user:
+            uid = int(user["user_id"])
+    if uid is None:
+        await message.reply("❌ Пользователь не найден в базе. Укажите числовой Telegram ID или напишите <code>!отмена</code>.")
+        return
+    await db.add_admin_log_recipient(chat_id, uid)
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(
+        f"✅ Пользователь <code>{uid}</code> добавлен в список получателей логов в ЛС!\n\n{text}",
+        reply_markup=kb,
+    )
 
 
 @router.message(AdminInputStates.restore_db)
