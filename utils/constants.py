@@ -35,6 +35,8 @@ PERMISSION_KEYS: tuple[str, ...] = (
     "can_pin",
     "can_notes",
     "can_call_all",
+    "can_manage_quotes",
+    "can_analytics",
 )
 
 PERMISSION_LABELS: dict[str, str] = {
@@ -49,6 +51,8 @@ PERMISSION_LABELS: dict[str, str] = {
     "can_pin": "Закрепление сообщений",
     "can_notes": "Управление заметками",
     "can_call_all": "Общий сбор (!общий сбор)",
+    "can_manage_quotes": "Управление цитатами (запрет/удаление)",
+    "can_analytics": "Отчёт админов и аналитика",
 }
 
 DEFAULT_RANKS: list[dict] = [
@@ -67,6 +71,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 0,
         "can_notes": 0,
         "can_call_all": 0,
+        "can_manage_quotes": 0,
+        "can_analytics": 0,
     },
     {
         "level": 1,
@@ -83,6 +89,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 0,
         "can_notes": 0,
         "can_call_all": 0,
+        "can_manage_quotes": 0,
+        "can_analytics": 0,
     },
     {
         "level": 2,
@@ -99,6 +107,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 1,
         "can_notes": 1,
         "can_call_all": 0,
+        "can_manage_quotes": 1,
+        "can_analytics": 0,
     },
     {
         "level": 3,
@@ -115,6 +125,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 1,
         "can_notes": 1,
         "can_call_all": 0,
+        "can_manage_quotes": 1,
+        "can_analytics": 1,
     },
     {
         "level": 4,
@@ -131,6 +143,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 1,
         "can_notes": 1,
         "can_call_all": 1,
+        "can_manage_quotes": 1,
+        "can_analytics": 1,
     },
     {
         "level": CREATOR_RANK_LEVEL,
@@ -147,6 +161,8 @@ DEFAULT_RANKS: list[dict] = [
         "can_pin": 1,
         "can_notes": 1,
         "can_call_all": 1,
+        "can_manage_quotes": 1,
+        "can_analytics": 1,
     },
 ]
 
@@ -841,4 +857,127 @@ AUTOMOD_ACTION_LABELS: dict[str, str] = {
     "delete": "🗑 Только удалить",
     "warn": "⚠️ Удалить + Пред",
     "mute": "🔇 Удалить + Мут (15м)",
+}
+
+
+# ==============================================================================
+# Цитатник, Дни рождения, Признания, Угадайка (1–10) и Ачивки
+# ==============================================================================
+QUOTE_ADD_COOLDOWN_SECONDS = 60        # Анти-флуд: 1 минута между добавлением цитат
+CONFESSION_COOLDOWN_SECONDS = 600      # 10 минут между анонимными признаниями
+BIRTHDAY_BONUS_SV = 150
+BIRTHDAY_BONUS_XP = 5
+
+GUESS_MIN_BET = 10
+GUESS_MAX_BET = 100_000
+GUESS_MULTIPLIER = 1.5                 # Коэффициент выигрыша 1.5 (ставка 50 -> возврат 75 SV)
+
+
+@dataclass(frozen=True)
+class AchievementInfo:
+    ach_id: str
+    emoji: str
+    title: str
+    description: str
+    reward_sv: int
+    reward_xp: int
+
+
+ACHIEVEMENTS: dict[str, AchievementInfo] = {
+    "first_steps": AchievementInfo(
+        ach_id="first_steps",
+        emoji="🐣",
+        title="Первые шаги",
+        description="Написать 10 сообщений в беседе SchoolVips",
+        reward_sv=50,
+        reward_xp=2,
+    ),
+    "chatterbox": AchievementInfo(
+        ach_id="chatterbox",
+        emoji="💬",
+        title="Душа компании",
+        description="Написать 250 сообщений в беседе",
+        reward_sv=200,
+        reward_xp=5,
+    ),
+    "veteran": AchievementInfo(
+        ach_id="veteran",
+        emoji="🏛",
+        title="Ветеран беседы",
+        description="Написать 1 000 сообщений в беседе",
+        reward_sv=500,
+        reward_xp=10,
+    ),
+    "night_owl": AchievementInfo(
+        ach_id="night_owl",
+        emoji="🦉",
+        title="Ночной дозор",
+        description="Проявить активность в беседе ночью (00:00–04:59 МСК)",
+        reward_sv=100,
+        reward_xp=3,
+    ),
+    "rich_sv": AchievementInfo(
+        ach_id="rich_sv",
+        emoji="💰",
+        title="Мажор SchoolVips",
+        description="Накопить 5 000 SV-коинов на балансе",
+        reward_sv=150,
+        reward_xp=5,
+    ),
+    "clan_member": AchievementInfo(
+        ach_id="clan_member",
+        emoji="🏴",
+        title="Боец клана",
+        description="Создать клан или вступить в клан беседы",
+        reward_sv=100,
+        reward_xp=3,
+    ),
+    "business_owner": AchievementInfo(
+        ach_id="business_owner",
+        emoji="🏢",
+        title="Бизнесмен SV",
+        description="Открыть собственный виртуальный бизнес",
+        reward_sv=100,
+        reward_xp=3,
+    ),
+    "knife_owner": AchievementInfo(
+        ach_id="knife_owner",
+        emoji="🔴",
+        title="Счастливый ножевик",
+        description="Выбить и хранить ★ Тайный нож из кейса CS 1.6",
+        reward_sv=300,
+        reward_xp=8,
+    ),
+    "family_person": AchievementInfo(
+        ach_id="family_person",
+        emoji="💍",
+        title="Семьянин",
+        description="Вступить в брак в беседе",
+        reward_sv=100,
+        reward_xp=3,
+    ),
+    "pet_lover": AchievementInfo(
+        ach_id="pet_lover",
+        emoji="🐾",
+        title="Заботливый хозяин",
+        description="Завести своего питомца",
+        reward_sv=75,
+        reward_xp=2,
+    ),
+    "gift_star": AchievementInfo(
+        ach_id="gift_star",
+        emoji="🎁",
+        title="Любимчик чата",
+        description="Получить 3 или более подарков в свой профиль",
+        reward_sv=150,
+        reward_xp=4,
+    ),
+    "rep_hero": AchievementInfo(
+        ach_id="rep_hero",
+        emoji="❤️",
+        title="Уважаемый игрок",
+        description="Набрать 10+ очков репутации в беседе",
+        reward_sv=200,
+        reward_xp=5,
+    ),
 }
