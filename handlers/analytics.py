@@ -95,13 +95,14 @@ def _render_activity_chart(
         else "<i>пока нет данных</i>"
     )
 
+    chart_body = "\n".join(chart_lines)
     text = (
         f"📈 <b>График активности чата SchoolVips ({days} дн., время МСК)</b>\n\n"
         f"💬 Сообщений за период: <b>{total_msgs:,}</b>\n"
         f"👋 Новых входов: <b>{total_joins}</b>\n"
         f"👥 Активных участников: <b>{active_members}</b> из <b>{total_members}</b>\n"
         f"🔥 Пик активности: {peak_str}\n\n"
-        f"<pre>{'\n'.join(chart_lines)}</pre>"
+        f"<pre>{chart_body}</pre>"
     ).replace(",", " ")
 
     kb = InlineKeyboardMarkup(
