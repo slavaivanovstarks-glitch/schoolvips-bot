@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatPermissions
 
 from database.db import Database
-from utils.constants import CHILD_DECAY_PER_HOUR
-from utils.formatting import esc, user_mention
+from utils.constants import BIRTHDAY_BONUS_SV, BIRTHDAY_BONUS_XP, CHILD_DECAY_PER_HOUR
+from utils.formatting import MSK_TZ, esc, format_coins, user_mention
 
 logger = logging.getLogger(__name__)
 
@@ -179,5 +180,57 @@ async def children_care_worker(bot: Bot, db: Database, interval_seconds: int = 3
             raise
         except Exception as exc:
             logger.exception("Ошибка в планировщике детей: %s", exc)
+
+        await asyncio.sleep(interval_seconds)
+
+
+async def process_due_birthdays_once(
+    bot: Bot, db: Database, now_msk: datetime | None = None
+) -> int:
+    """Поздравить всех именинников на текущую дату (МСК). Возвращает число поздравленных."""
+    now = now_msk or datetime.now(MSK_TZ)
+    due = await db.list_due_birthdays_today(now.day, now.month, now.year)
+    greeted = 0
+    for row in due:
+        chat_id = int(row["chat_id"])
+        uid = int(row["user_id"])
+        uname = (row.get("full_name") or row.get("nickname") or f"ID {uid}").strip()
+
+        # Помечаем год ДО отправки, чтобы при перезапуске не было повторного поздравления
+        await db.set_member_fields(chat_id, uid, last_bday_greet_year=now.year)
+        if BIRTHDAY_BONUS_SV > 0:
+            await db.add_balance(chat_id, uid, BIRTHDAY_BONUS_SV)
+        if BIRTHDAY_BONUS_XP > 0:
+            await db.add_xp(chat_id, uid, BIRTHDAY_BONUS_XP)
+
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"🎉🎂 <b>С ДНЁМ РОЖДЕНИЯ, {user_mention(uid, uname)}!</b> 🎂🎉\n\n"
+                    f"Вся команда и участники проекта <b>SchoolVips</b> поздравляют тебя с праздником!\n"
+                    f"Желаем ярких побед на JB, отличного настроения и крутого настроения каждый день!\n\n"
+                    f"🎁 Подарок от бота: <b>+{format_coins(BIRTHDAY_BONUS_SV)}</b> и <b>+{BIRTHDAY_BONUS_XP} XP</b>!"
+                ),
+            )
+        except TelegramAPIError as exc:
+            logger.debug("Не удалось отправить поздравление с ДР в чат %s: %s", chat_id, exc)
+        greeted += 1
+    return greeted
+
+
+async def birthday_greeting_worker(
+    bot: Bot, db: Database, interval_seconds: int = 1800
+) -> None:
+    """Фоновый планировщик поздравлений с днём рождения по московскому времени (МСК)."""
+    logger.info("Фоновый планировщик дней рождения запущен (интервал %d сек.).", interval_seconds)
+    while True:
+        try:
+            await process_due_birthdays_once(bot, db)
+        except asyncio.CancelledError:
+            logger.info("Фоновый планировщик дней рождения остановлен.")
+            raise
+        except Exception as exc:
+            logger.exception("Ошибка в планировщике дней рождения: %s", exc)
 
         await asyncio.sleep(interval_seconds)
