@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,7 @@ _ALLOWED_CHAT_FIELDS = {
     "stopwords_mute_seconds",
     "automod_exempt_rank",
     "log_chat_id",
+    "captcha_enabled",
 }
 
 _ALLOWED_MEMBER_FIELDS = {
@@ -77,6 +78,13 @@ _ALLOWED_MEMBER_FIELDS = {
     "last_mines_at",
     "last_clan_left_at",
     "last_business_sold_at",
+    "quote_ban_until",
+    "last_quote_at",
+    "birth_day",
+    "birth_month",
+    "last_bday_greet_year",
+    "confession_banned",
+    "last_confession_at",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -167,6 +175,7 @@ class Database:
                 stopwords_mute_seconds INTEGER NOT NULL DEFAULT 900,
                 automod_exempt_rank INTEGER NOT NULL DEFAULT 1,
                 log_chat_id INTEGER DEFAULT NULL,
+                captcha_enabled INTEGER NOT NULL DEFAULT 1,
                 default_servers_seeded INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -204,6 +213,13 @@ class Database:
                 last_mines_at INTEGER NOT NULL DEFAULT 0,
                 last_clan_left_at INTEGER NOT NULL DEFAULT 0,
                 last_business_sold_at INTEGER NOT NULL DEFAULT 0,
+                quote_ban_until INTEGER NOT NULL DEFAULT 0,
+                last_quote_at INTEGER NOT NULL DEFAULT 0,
+                birth_day INTEGER DEFAULT NULL,
+                birth_month INTEGER DEFAULT NULL,
+                last_bday_greet_year INTEGER NOT NULL DEFAULT 0,
+                confession_banned INTEGER NOT NULL DEFAULT 0,
+                last_confession_at INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -229,6 +245,8 @@ class Database:
                 can_pin INTEGER NOT NULL DEFAULT 0,
                 can_notes INTEGER NOT NULL DEFAULT 0,
                 can_call_all INTEGER NOT NULL DEFAULT 0,
+                can_manage_quotes INTEGER NOT NULL DEFAULT 0,
+                can_analytics INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, level)
             );
 
@@ -414,6 +432,35 @@ class Database:
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (chat_id, user_id)
             );
+
+            CREATE TABLE IF NOT EXISTS chat_quotes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                author_id INTEGER DEFAULT NULL,
+                author_name TEXT NOT NULL DEFAULT '',
+                quote_text TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_quotes_chat ON chat_quotes(chat_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS user_achievements (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                ach_id TEXT NOT NULL,
+                unlocked_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id, ach_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_hourly_stats (
+                chat_id INTEGER NOT NULL,
+                day_key TEXT NOT NULL,
+                hour_msk INTEGER NOT NULL,
+                messages_count INTEGER NOT NULL DEFAULT 0,
+                joins_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, day_key, hour_msk)
+            );
+            CREATE INDEX IF NOT EXISTS idx_hourly_chat_day ON chat_hourly_stats(chat_id, day_key);
             """
         )
         # Безопасная миграция для уже существующих БД
@@ -464,6 +511,7 @@ class Database:
             ("stopwords_mute_seconds", "INTEGER NOT NULL DEFAULT 900"),
             ("automod_exempt_rank", "INTEGER NOT NULL DEFAULT 1"),
             ("log_chat_id", "INTEGER DEFAULT NULL"),
+            ("captcha_enabled", "INTEGER NOT NULL DEFAULT 1"),
         )
         for col_name, col_ddl in new_chat_migrations:
             if col_name not in chat_cols:
@@ -481,32 +529,44 @@ class Database:
                 "UPDATE ranks SET can_call_all = 1 WHERE level IN (4, ?)",
                 (CREATOR_RANK_LEVEL,),
             )
+        if "can_manage_quotes" not in rank_cols:
+            await self.conn.execute(
+                "ALTER TABLE ranks ADD COLUMN can_manage_quotes INTEGER NOT NULL DEFAULT 0"
+            )
+            await self.conn.execute(
+                "UPDATE ranks SET can_manage_quotes = 1 WHERE level >= 2 OR level = ?",
+                (CREATOR_RANK_LEVEL,),
+            )
+        if "can_analytics" not in rank_cols:
+            await self.conn.execute(
+                "ALTER TABLE ranks ADD COLUMN can_analytics INTEGER NOT NULL DEFAULT 0"
+            )
+            await self.conn.execute(
+                "UPDATE ranks SET can_analytics = 1 WHERE level >= 3 OR level = ?",
+                (CREATOR_RANK_LEVEL,),
+            )
         cur_cm = await self.conn.execute("PRAGMA table_info(chat_members)")
         cm_cols = {row["name"] for row in await cur_cm.fetchall()}
-        if "nickname" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN nickname TEXT DEFAULT NULL"
-            )
-        if "last_roulette_at" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN last_roulette_at INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_blackjack_at" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN last_blackjack_at INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_mines_at" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN last_mines_at INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_clan_left_at" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN last_clan_left_at INTEGER NOT NULL DEFAULT 0"
-            )
-        if "last_business_sold_at" not in cm_cols:
-            await self.conn.execute(
-                "ALTER TABLE chat_members ADD COLUMN last_business_sold_at INTEGER NOT NULL DEFAULT 0"
-            )
+        new_cm_migrations = (
+            ("nickname", "TEXT DEFAULT NULL"),
+            ("last_roulette_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_blackjack_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_mines_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_clan_left_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_business_sold_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("quote_ban_until", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_quote_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("birth_day", "INTEGER DEFAULT NULL"),
+            ("birth_month", "INTEGER DEFAULT NULL"),
+            ("last_bday_greet_year", "INTEGER NOT NULL DEFAULT 0"),
+            ("confession_banned", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_confession_at", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col_name, col_ddl in new_cm_migrations:
+            if col_name not in cm_cols:
+                await self.conn.execute(
+                    f"ALTER TABLE chat_members ADD COLUMN {col_name} {col_ddl}"
+                )
         cur_mar = await self.conn.execute("PRAGMA table_info(marriages)")
         mar_cols = {row["name"] for row in await cur_mar.fetchall()}
         if "last_wedding_night_at" not in mar_cols:
@@ -976,8 +1036,9 @@ class Database:
                 INSERT OR IGNORE INTO ranks (
                     chat_id, level, name, emoji,
                     can_delete, can_mute, can_warn, can_kick, can_ban,
-                    can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes, can_call_all
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes,
+                    can_call_all, can_manage_quotes, can_analytics
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chat_id,
@@ -995,6 +1056,8 @@ class Database:
                     r["can_pin"],
                     r["can_notes"],
                     r.get("can_call_all", 0),
+                    r.get("can_manage_quotes", 0),
+                    r.get("can_analytics", 0),
                 ),
             )
 
@@ -1048,8 +1111,9 @@ class Database:
             INSERT INTO ranks (
                 chat_id, level, name, emoji,
                 can_delete, can_mute, can_warn, can_kick, can_ban,
-                can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes, can_call_all
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                can_set_welcome, can_set_rules, can_manage_ranks, can_pin, can_notes,
+                can_call_all, can_manage_quotes, can_analytics
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id, level) DO UPDATE SET
                 name = excluded.name,
                 emoji = excluded.emoji
@@ -1070,6 +1134,8 @@ class Database:
                 perms["can_pin"],
                 perms["can_notes"],
                 perms["can_call_all"],
+                perms["can_manage_quotes"],
+                perms["can_analytics"],
             ),
         )
         await self.conn.commit()
@@ -1091,6 +1157,21 @@ class Database:
                 "UPDATE ranks SET name = ? WHERE chat_id = ? AND level = ?",
                 (new_name.strip(), chat_id, level),
             )
+        await self.conn.commit()
+        return True
+
+    async def update_rank_emoji(self, chat_id: int, level: int, emoji: str) -> bool:
+        """Обновить значок (смайлик) ЛЮБОГО ранга, включая Создателя (100) и Участника (0)."""
+        rank = await self.get_rank(chat_id, level)
+        if not rank:
+            return False
+        clean_emoji = emoji.strip()[:16]
+        if not clean_emoji:
+            return False
+        await self.conn.execute(
+            "UPDATE ranks SET emoji = ? WHERE chat_id = ? AND level = ?",
+            (clean_emoji, chat_id, level),
+        )
         await self.conn.commit()
         return True
 
@@ -2517,3 +2598,367 @@ class Database:
                     },
                 )
         return rows
+
+    # ==========================================================================
+    # Цитатник беседы (chat_quotes)
+    # ==========================================================================
+    async def add_quote(
+        self,
+        chat_id: int,
+        author_id: int | None,
+        author_name: str,
+        quote_text: str,
+        added_by: int,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        cur = await self.conn.execute(
+            """
+            INSERT INTO chat_quotes (chat_id, author_id, author_name, quote_text, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, author_id, author_name.strip()[:80], quote_text.strip()[:700], added_by, now),
+        )
+        qid = int(cur.lastrowid)
+        await self.conn.commit()
+        return (await self.get_quote_by_id(chat_id, qid)) or {
+            "id": qid,
+            "chat_id": chat_id,
+            "author_id": author_id,
+            "author_name": author_name,
+            "quote_text": quote_text,
+            "added_by": added_by,
+            "created_at": now,
+        }
+
+    async def get_quote_by_id(self, chat_id: int, quote_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM chat_quotes WHERE chat_id = ? AND id = ?",
+            (chat_id, quote_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_random_quote(self, chat_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM chat_quotes WHERE chat_id = ? ORDER BY RANDOM() LIMIT 1",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_quotes(
+        self,
+        chat_id: int,
+        author_id: int | None = None,
+        limit: int = 8,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if author_id is not None:
+            cur_cnt = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_quotes WHERE chat_id = ? AND author_id = ?",
+                (chat_id, author_id),
+            )
+            cnt_row = await cur_cnt.fetchone()
+            total = int(cnt_row["cnt"]) if cnt_row else 0
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM chat_quotes
+                WHERE chat_id = ? AND author_id = ?
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (chat_id, author_id, limit, offset),
+            )
+        else:
+            cur_cnt = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_quotes WHERE chat_id = ?",
+                (chat_id,),
+            )
+            cnt_row = await cur_cnt.fetchone()
+            total = int(cnt_row["cnt"]) if cnt_row else 0
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM chat_quotes
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (chat_id, limit, offset),
+            )
+        return [dict(r) for r in await cur.fetchall()], total
+
+    async def delete_quote(self, chat_id: int, quote_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM chat_quotes WHERE chat_id = ? AND id = ?",
+            (chat_id, quote_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    # ==========================================================================
+    # Календарь дней рождения (birth_day / birth_month)
+    # ==========================================================================
+    async def set_birthday(
+        self, chat_id: int, user_id: int, day: int, month: int
+    ) -> None:
+        await self.ensure_member(chat_id, user_id)
+        await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET birth_day = ?, birth_month = ?, last_bday_greet_year = 0
+            WHERE chat_id = ? AND user_id = ?
+            """,
+            (day, month, chat_id, user_id),
+        )
+        await self.conn.commit()
+
+    async def clear_birthday(self, chat_id: int, user_id: int) -> None:
+        await self.ensure_member(chat_id, user_id)
+        await self.conn.execute(
+            """
+            UPDATE chat_members
+            SET birth_day = NULL, birth_month = NULL, last_bday_greet_year = 0
+            WHERE chat_id = ? AND user_id = ?
+            """,
+            (chat_id, user_id),
+        )
+        await self.conn.commit()
+
+    async def list_chat_birthdays(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.birth_day, cm.birth_month, cm.nickname,
+                   u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.birth_day IS NOT NULL AND cm.birth_month IS NOT NULL
+            ORDER BY cm.birth_month ASC, cm.birth_day ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def list_due_birthdays_today(
+        self, day: int, month: int, year: int
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.chat_id, cm.user_id, cm.birth_day, cm.birth_month, cm.nickname,
+                   u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.birth_day = ? AND cm.birth_month = ? AND cm.last_bday_greet_year < ?
+            """,
+            (day, month, year),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Система достижений (user_achievements)
+    # ==========================================================================
+    async def unlock_achievement(
+        self, chat_id: int, user_id: int, ach_id: str
+    ) -> bool:
+        now = int(time.time())
+        cur = await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO user_achievements (chat_id, user_id, ach_id, unlocked_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (chat_id, user_id, ach_id, now),
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+    async def list_user_achievements(
+        self, chat_id: int, user_id: int
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT ach_id, unlocked_at
+            FROM user_achievements
+            WHERE chat_id = ? AND user_id = ?
+            ORDER BY unlocked_at ASC
+            """,
+            (chat_id, user_id),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Анонимные признания (чаты участника и список ограниченных)
+    # ==========================================================================
+    async def list_user_chats_for_confession(self, user_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT c.chat_id, c.title, cm.confession_banned, cm.last_confession_at
+            FROM chat_members cm
+            JOIN chats c ON c.chat_id = cm.chat_id
+            WHERE cm.user_id = ?
+            ORDER BY cm.last_seen_at DESC
+            """,
+            (user_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def list_confession_banned_members(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.nickname, cm.rank_level, u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.confession_banned = 1
+            ORDER BY u.full_name ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Аналитика чата по часам (МСК) и отчёт по работе администрации
+    # ==========================================================================
+    async def record_hourly_stat(
+        self,
+        chat_id: int,
+        day_key: str,
+        hour_msk: int,
+        *,
+        messages_delta: int = 0,
+        joins_delta: int = 0,
+    ) -> None:
+        hour_msk = max(0, min(23, int(hour_msk)))
+        await self.conn.execute(
+            """
+            INSERT INTO chat_hourly_stats (chat_id, day_key, hour_msk, messages_count, joins_count)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, day_key, hour_msk) DO UPDATE SET
+                messages_count = messages_count + excluded.messages_count,
+                joins_count = joins_count + excluded.joins_count
+            """,
+            (chat_id, day_key, hour_msk, int(messages_delta), int(joins_delta)),
+        )
+        await self.conn.commit()
+
+    async def get_hourly_activity(
+        self, chat_id: int, days: int = 7
+    ) -> dict[str, Any]:
+        days = max(1, min(90, int(days)))
+        now_msk = datetime.now(MSK_TZ)
+        start_day = (now_msk - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+        cur = await self.conn.execute(
+            """
+            SELECT hour_msk, SUM(messages_count) AS msgs, SUM(joins_count) AS joins
+            FROM chat_hourly_stats
+            WHERE chat_id = ? AND day_key >= ?
+            GROUP BY hour_msk
+            """,
+            (chat_id, start_day),
+        )
+        by_hour = {h: 0 for h in range(24)}
+        total_messages = 0
+        total_joins = 0
+        for r in await cur.fetchall():
+            h = int(r["hour_msk"])
+            m = int(r["msgs"] or 0)
+            j = int(r["joins"] or 0)
+            if 0 <= h <= 23:
+                by_hour[h] = m
+            total_messages += m
+            total_joins += j
+
+        cutoff_ts = int(time.time()) - days * 86400
+        cur_act = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM chat_members WHERE chat_id = ? AND last_seen_at >= ?",
+            (chat_id, cutoff_ts),
+        )
+        act_row = await cur_act.fetchone()
+        active_members = int(act_row["cnt"]) if act_row else 0
+
+        cur_tot = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM chat_members WHERE chat_id = ?",
+            (chat_id,),
+        )
+        tot_row = await cur_tot.fetchone()
+        total_members = int(tot_row["cnt"]) if tot_row else 0
+
+        return {
+            "days": days,
+            "by_hour": by_hour,
+            "total_messages": total_messages,
+            "total_joins": total_joins,
+            "active_members": active_members,
+            "total_members": total_members,
+        }
+
+    async def get_admin_activity_report(
+        self,
+        chat_id: int,
+        days: int = 7,
+        owner_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Отчёт по работе всей администрации беседы за последние N дней."""
+        days = max(1, min(90, int(days)))
+        cutoff_ts = int(time.time()) - days * 86400
+        staff_rows = await self.list_chat_staff_candidates(chat_id, owner_ids=owner_ids)
+
+        # Все наказания/действия модераторов за период
+        cur = await self.conn.execute(
+            """
+            SELECT moderator_id, action, COUNT(*) AS cnt
+            FROM punishments
+            WHERE chat_id = ? AND created_at >= ? AND moderator_id > 0
+            GROUP BY moderator_id, action
+            """,
+            (chat_id, cutoff_ts),
+        )
+        actions_map: dict[int, dict[str, int]] = {}
+        for r in await cur.fetchall():
+            mid = int(r["moderator_id"])
+            act = str(r["action"])
+            actions_map.setdefault(mid, {})[act] = int(r["cnt"])
+
+        ranks_list = await self.get_ranks(chat_id, ascending=False)
+        ranks_by_lvl = {int(rk["level"]): rk for rk in ranks_list}
+        today_key = datetime.now(MSK_TZ).strftime("%Y-%m-%d")
+
+        report: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for st in staff_rows:
+            uid = int(st["user_id"])
+            seen_ids.add(uid)
+            mem = await self.ensure_member(chat_id, uid)
+            lvl = int(st["rank_level"])
+            rk = ranks_by_lvl.get(lvl)
+            acts = actions_map.get(uid, {})
+            mutes = acts.get("mute", 0)
+            bans = acts.get("ban", 0)
+            kicks = acts.get("kick", 0)
+            warns = acts.get("warn", 0)
+            unactions = acts.get("unmute", 0) + acts.get("unban", 0) + acts.get("unwarn", 0)
+            total_actions = mutes + bans + kicks + warns + unactions
+            msgs_today = int(mem["messages_today"]) if mem.get("messages_day_key") == today_key else 0
+            report.append(
+                {
+                    "user_id": uid,
+                    "full_name": st.get("full_name") or f"ID {uid}",
+                    "nickname": (st.get("nickname") or "").strip(),
+                    "rank_level": lvl,
+                    "rank_name": rk["name"] if rk else f"Ранг {lvl}",
+                    "rank_emoji": rk["emoji"] if rk else "⭐️",
+                    "mutes": mutes,
+                    "bans": bans,
+                    "kicks": kicks,
+                    "warns": warns,
+                    "unactions": unactions,
+                    "total_actions": total_actions,
+                    "messages_today": msgs_today,
+                    "messages_total": int(mem.get("messages_total", 0)),
+                    "last_seen_at": int(mem.get("last_seen_at", 0)),
+                }
+            )
+
+        # Сортируем: сначала по числу действий, затем по рангу и сообщениям
+        report.sort(
+            key=lambda x: (x["total_actions"], x["rank_level"], x["messages_today"]),
+            reverse=True,
+        )
+        return report
