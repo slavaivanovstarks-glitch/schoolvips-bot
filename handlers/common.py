@@ -12,11 +12,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from config import Config
 from database.db import Database
+from handlers.birthdays import format_birthday_date
 from services.permissions import get_effective_rank, has_permission
 from services.target_resolver import resolve_target_user
 from services.weather import fetch_weather
 from utils.command_filter import PrefixCommand
 from utils.constants import (
+    ACHIEVEMENTS,
     BOT_DISPLAY_NAME,
     BUSINESS_CATALOG,
     CASE_SKINS_BY_ID,
@@ -51,6 +53,10 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!приветствие</code> — показать приветствие беседы\n"
         "• <code>!правила</code> — правила беседы SchoolVips\n"
         "• <code>!профиль</code> / <code>!кто я</code> — ваша карточка участника\n"
+        "• <code>!ачивки</code> — система достижений и наград SV / XP\n"
+        "• <code>+цитата</code> (ответом) / <code>!цитата</code> / <code>!цитаты</code> / <code>!-цитата ID</code> — цитатник беседы\n"
+        "• <code>!др ДД.ММ</code> (одноразово) / <code>!ближайшие др</code> — календарь дней рождения\n"
+        "• <code>!признание &lt;текст&gt;</code> (в ЛС боту) — анонимное признание в беседу\n"
         "• <code>+ник &lt;никнейм&gt;</code> / <code>-ник</code> — установить / удалить свой ник\n"
         "• <code>!ник</code> (ответом, <code>@user</code> или <code>ID</code>) • <code>!ники</code> — список ников\n"
         "• <code>!погода &lt;город&gt;</code> — текущая погода в городе\n"
@@ -73,6 +79,9 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!закрепить</code> / <code>!открепить</code> — работа с закрепом\n"
         "• <code>!чат закрыть</code> / <code>!чат открыть</code> — режим тишины\n"
         "• <code>!общий сбор [текст]</code> — уведомить всех участников беседы (право задаётся рангу)\n"
+        "• <code>!запретить цитаты [срок|навсегда]</code> / <code>!разрешить цитаты</code> — управление цитатником\n"
+        "• <code>!отчёт админов [7|30]</code> — отчёт по работе администрации\n"
+        "• <code>!аналитика [7|30]</code> — график активности чата по часам (МСК)\n"
         "• <code>+приветствие &lt;текст&gt;</code> / <code>-приветствие</code> — задать / удалить приветствие\n"
         "• <code>+правила &lt;текст&gt;</code> / <code>-правила</code> — задать / удалить правила",
     ),
@@ -85,6 +94,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "<b>Только для владельца беседы (ранг Создатель):</b>\n"
         "• <code>!создать ранг &lt;1-99&gt; &lt;название&gt;</code> — добавить новый ранг\n"
         "• <code>!переименовать ранг &lt;ур&gt; &lt;новое название&gt;</code> — изменить название\n"
+        "• <code>!значок ранга &lt;ур&gt; &lt;смайлик&gt;</code> — задать смайлик (в т.ч. для Создателя 100!)\n"
         "• <code>!права ранга &lt;ур&gt;</code> — гибкая настройка прав кнопками\n"
         "• <code>!удалить ранг &lt;ур&gt;</code> — удалить кастомный ранг",
     ),
@@ -118,6 +128,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!кейсы</code> / <code>!кейс</code> (250 SV) / <code>!инвентарь</code> — кейсы CS 1.6 и скины\n"
         "• <code>!мафия</code> / <code>!стоп мафия</code> — полноценная Мафия с секретными ролями в ЛС и ночной тишиной\n"
         "• <code>!покер [ставка]</code> — Техасский Холдем (1 победитель забирает весь банк SV!)\n"
+        "• <code>!угадайка &lt;ставка&gt; [1-10]</code> — угадай число от 1 до 10 и забери выигрыш ×1.5!\n"
         "• <code>!рулетка &lt;ставка&gt; [красное|черное|зеленое|0-36]</code> — рулетка на SV (КД 1 мин.)\n"
         "• <code>!ударить</code> / <code>!шлёпнуть</code> / <code>!подарить</code> / <code>!обнять</code> / <code>!поцеловать</code> (все: <code>!рп</code>)\n"
         "• <code>!вероятность &lt;событие&gt;</code> — какова вероятность, что...\n"
@@ -133,8 +144,8 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
     ),
     "servers": (
         "🔫 Мониторинг серверов CS 1.6",
-        "• <code>!сервер</code> (или <code>!онлайн</code>) — название сервера, карта, онлайн и текущий список игроков\n"
-        "• <code>!сервер 1</code> / <code>!сервер 2</code> — открыть конкретный сервер проекта\n\n"
+        "• <code>!сервер</code> / <code>сервер</code> (без «!», в любом регистре) — онлайн, карта и игроки CS 1.6\n"
+        "• <code>!сервер 1</code> / <code>сервер 1</code> — открыть конкретный сервер проекта\n\n"
         "<b>Только для владельца беседы:</b>\n"
         "• <code>+сервер IP:PORT [название]</code> — добавить сервер CS 1.6\n"
         "• <code>-сервер &lt;номер или IP&gt;</code> — удалить сервер",
@@ -203,6 +214,14 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
                 res = await join_court_from_deeplink(bot, db, int(raw_cid), message.from_user)
                 await message.reply(res)
                 return
+        if len(parts) == 2 and parts[1] == "confess":
+            await message.reply(
+                "💌 <b>Анонимные признания SchoolVips</b>\n\n"
+                "Отправьте прямо сюда сообщение в формате:\n"
+                "<code>!признание Ваш анонимный текст</code>\n\n"
+                "<i>Ваше имя в беседе скрыто (длина: 5–600 символов, КД 10 минут).</i>"
+            )
+            return
 
     me = await bot.get_me()
     add_url = f"https://t.me/{me.username}?startgroup=true" if me.username else None
@@ -286,6 +305,7 @@ async def cmd_profile(
     gifts = await db.get_user_gifts(message.chat.id, uid, limit=5)
     gifts_total = await db.count_user_gifts(message.chat.id, uid)
     best_skin_row, inv_total = await db.get_user_best_skin(message.chat.id, uid)
+    ach_rows = await db.list_user_achievements(message.chat.id, uid)
 
     level, cur_xp, need_xp = calculate_level(int(m["xp"]))
     xp_bar = progress_bar(cur_xp, need_xp, length=10)
@@ -347,11 +367,25 @@ async def cmd_profile(
         inv_line = ""
 
     nick_line = f"🏷 Ник: <b>{esc(m['nickname'])}</b>\n" if m.get("nickname") else ""
+    bday_line = (
+        f"🎂 День рождения: <b>{esc(format_birthday_date(int(m['birth_day']), int(m['birth_month'])))}</b>\n"
+        if m.get("birth_day") is not None and m.get("birth_month") is not None
+        else ""
+    )
+    ach_emojis = "".join(
+        ACHIEVEMENTS[r["ach_id"]].emoji for r in ach_rows if r["ach_id"] in ACHIEVEMENTS
+    )
+    ach_line = (
+        f"🏅 Ачивки: <b>{len(ach_rows)}/{len(ACHIEVEMENTS)}</b> {ach_emojis}\n"
+        if ach_rows
+        else f"🏅 Ачивки: <b>0/{len(ACHIEVEMENTS)}</b> <i>(<code>!ачивки</code>)</i>\n"
+    )
 
     await message.reply(
         f"🪪 <b>Профиль участника SchoolVips</b>\n\n"
         f"👤 Имя: {user_mention(uid, m['full_name'] or uname)} (<code>{uid}</code>)\n"
         f"{nick_line}"
+        f"{bday_line}"
         f"🎖 Ранг: {esc(rank['emoji'])} <b>{esc(rank['name'])}</b>\n"
         f"{clan_line}"
         f"{biz_line}"
@@ -359,6 +393,7 @@ async def cmd_profile(
         f"<code>[{xp_bar}]</code> {cur_xp}/{need_xp} XP\n"
         f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
         f"❤️ Репутация: <b>{m['reputation']}</b>\n"
+        f"{ach_line}"
         f"{marriage_line}\n"
         f"{pet_line}\n"
         f"{inv_line}"

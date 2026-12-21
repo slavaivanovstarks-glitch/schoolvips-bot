@@ -221,6 +221,51 @@ async def cmd_rename_rank(
 
 @router.message(
     F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("значок ранга", "эмодзи ранга", "иконка ранга", "смайлик ранга"),
+)
+async def cmd_set_rank_emoji(
+    message: Message, cmd_args: str, bot: Bot, db: Database, config: Config
+) -> None:
+    """Установить значок/смайлик рядом с названием ЛЮБОГО ранга, включая Создателя (100)."""
+    if not message.from_user:
+        return
+    if not await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+        await message.reply("❌ Менять значки рангов может только владелец беседы.")
+        return
+
+    parts = cmd_args.strip().split(maxsplit=1)
+    if len(parts) < 2 or not parts[0].isdigit():
+        await message.reply(
+            "🎨 <b>Установка значка (смайлика) рядом с рангом</b>\n\n"
+            "<b>Использование:</b> <code>!значок ранга &lt;уровень&gt; &lt;смайлик&gt;</code>\n"
+            "<b>Примеры:</b>\n"
+            "• <code>!значок ранга 100 🩷</code> — поставить розовое сердечко для ранга Создатель\n"
+            "• <code>!значок ранга 2 🔥</code> — изменить значок Модератора\n\n"
+            "<i>Посмотреть уровни рангов: <code>!ранги</code> • Также доступно в <code>!панель</code> → Ранги.</i>"
+        )
+        return
+
+    level = int(parts[0])
+    new_emoji = parts[1].strip()
+    if not new_emoji or len(new_emoji) > 16:
+        await message.reply("❌ Укажите 1–2 смайлика (до 16 символов).")
+        return
+
+    ok = await db.update_rank_emoji(message.chat.id, level, new_emoji)
+    if not ok:
+        await message.reply(f"❌ Ранг с уровнем <code>{level}</code> не найден. Смотрите <code>!ранги</code>.")
+        return
+
+    rank = await db.get_rank(message.chat.id, level)
+    r_name = esc(rank["name"]) if rank else f"Ранг {level}"
+    await message.reply(
+        f"✅ Значок ранга обновлён! Теперь ранг уровня <code>{level}</code> отображается как:\n"
+        f"{esc(new_emoji)} <b>{r_name}</b>"
+    )
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
     PrefixCommand("удалить ранг", "-ранг"),
 )
 async def cmd_delete_rank(

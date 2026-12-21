@@ -23,6 +23,7 @@ from aiogram.types import (
 
 from config import Config
 from database.db import Database
+from handlers.birthdays import format_birthday_date, parse_birthday_ddmm
 from services.a2s import parse_server_address, query_cs16_server
 from services.admin_log import send_moderation_log
 from services.permissions import get_effective_rank, is_chat_owner
@@ -70,6 +71,8 @@ class AdminInputStates(StatesGroup):
     set_marriage_days = State()
     create_rank = State()
     rename_rank = State()
+    set_rank_emoji = State()
+    set_user_birthday = State()
     set_welcome = State()
     set_rules = State()
     add_server = State()
@@ -241,12 +244,22 @@ async def _render_user_card(
         else "Случайно"
     )
 
+    bday_str = (
+        format_birthday_date(int(m["birth_day"]), int(m["birth_month"]))
+        if m.get("birth_day") is not None and m.get("birth_month") is not None
+        else "Не указан"
+    )
+    cnf_banned = int(m.get("confession_banned") or 0) == 1
+    cnf_str = "❌ Отключены" if cnf_banned else "✅ Разрешены"
+
     text = (
         f"👤 <b>Карточка участника (Админ-панель)</b>\n\n"
         f"🪪 Имя: {user_mention(uid, name)} (<code>{uid}</code>)\n"
         f"🎖 Ранг: {esc(rank['emoji'])} <b>{esc(rank['name'])}</b> [{rank['level']}]\n"
         f"⭐ Уровень: <b>{lvl}</b> • Опыт: <b>{m['xp']} XP</b> ({cur_xp}/{need_xp})\n"
         f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
+        f"🎂 День рождения: <b>{esc(bday_str)}</b>\n"
+        f"💌 Анонимные признания: <b>{cnf_str}</b>\n"
         f"🐾 Питомец: <b>{pet_str}</b>\n"
         f"💍 Брак: {mar_str}\n"
         f"🎭 Роль в след. Мафии: <b>{pre_role_str}</b>\n"
@@ -267,6 +280,13 @@ async def _render_user_card(
             [
                 InlineKeyboardButton(text="💍 Брак", callback_data=f"adm:umar:{chat_id}:{uid}"),
                 InlineKeyboardButton(text="🛡 Модерация", callback_data=f"adm:umod:{chat_id}:{uid}"),
+            ],
+            [
+                InlineKeyboardButton(text="🎂 День рождения", callback_data=f"adm:ubd:{chat_id}:{uid}"),
+                InlineKeyboardButton(
+                    text=("💌 Признания: ❌ Выкл" if cnf_banned else "💌 Признания: ✅ Вкл"),
+                    callback_data=f"adm:ucnf:{chat_id}:{uid}",
+                ),
             ],
             [
                 InlineKeyboardButton(text="🎭 Роль в Мафии", callback_data=f"adm:umaf:{chat_id}:{uid}"),
@@ -871,6 +891,61 @@ async def cb_admin_panel(
         )
         return
 
+    # ----- Редактирование дня рождения участника владельцем -----
+    if section == "ubd" and len(parts) >= 4:
+        uid = int(parts[3])
+        if len(parts) == 5:
+            op = parts[4]
+            if op == "set":
+                await state.set_state(AdminInputStates.set_user_birthday)
+                await state.update_data(adm_chat_id=chat_id, target_uid=uid)
+                await _safe_edit(
+                    callback,
+                    f"🎂 <b>Редактирование дня рождения участника <code>{uid}</code></b>\n\n"
+                    f"Введите дату в формате <code>ДД.ММ</code> (например: <code>15.05</code>):",
+                    _cancel_kb(chat_id, f"adm:ubd:{chat_id}:{uid}"),
+                )
+                return
+            if op == "clr":
+                await db.clear_birthday(chat_id, uid)
+                await callback.answer("Дата рождения удалена 🗑")
+
+        m = await db.get_member_with_user(chat_id, uid)
+        bday_str = (
+            format_birthday_date(int(m["birth_day"]), int(m["birth_month"]))
+            if m.get("birth_day") is not None and m.get("birth_month") is not None
+            else "<i>не указан</i>"
+        )
+        rows = [
+            [InlineKeyboardButton(text="✏️ Задать / изменить дату (ДД.ММ)", callback_data=f"adm:ubd:{chat_id}:{uid}:set")]
+        ]
+        if m.get("birth_day") is not None:
+            rows.append([InlineKeyboardButton(text="🗑 Очистить дату рождения", callback_data=f"adm:ubd:{chat_id}:{uid}:clr")])
+        rows.append([InlineKeyboardButton(text="⬅️ К участнику", callback_data=f"adm:user:{chat_id}:{uid}")])
+        await _safe_edit(
+            callback,
+            f"🎂 <b>День рождения — {user_mention(uid, m['full_name'])}</b>\n\n"
+            f"Текущая дата: <b>{bday_str}</b>\n\n"
+            f"<i>Участник может установить дату только один раз. Владелец может исправить ошибку в любой момент.</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    # ----- Вкл/выкл анонимных признаний конкретному участнику -----
+    if section == "ucnf" and len(parts) >= 4:
+        uid = int(parts[3])
+        m = await db.ensure_member(chat_id, uid)
+        new_banned = 0 if int(m.get("confession_banned") or 0) == 1 else 1
+        await db.set_member_fields(chat_id, uid, confession_banned=new_banned)
+        await callback.answer(
+            "Анонимные признания отключены для участника ❌"
+            if new_banned
+            else "Анонимные признания снова разрешены ✅"
+        )
+        text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+        await _safe_edit(callback, text, kb)
+        return
+
     # ----- Управление рангами -----
     if section == "ranks":
         ranks = await db.get_ranks(chat_id, ascending=False)
@@ -916,6 +991,17 @@ async def cb_admin_panel(
                     _cancel_kb(chat_id, f"adm:redit:{chat_id}:{lvl}"),
                 )
                 return
+            if op == "emo":
+                await state.set_state(AdminInputStates.set_rank_emoji)
+                await state.update_data(adm_chat_id=chat_id, rank_level=lvl)
+                await _safe_edit(
+                    callback,
+                    f"🎨 <b>Значок (смайлик) ранга уровня <code>{lvl}</code></b>\n\n"
+                    f"Отправьте любой смайлик, который будет отображаться рядом с названием ранга "
+                    f"(например: 🩷, 👑, 🔥, ⚡, 💎):",
+                    _cancel_kb(chat_id, f"adm:redit:{chat_id}:{lvl}"),
+                )
+                return
             if op == "del":
                 ok = await db.delete_rank(chat_id, lvl)
                 if ok:
@@ -945,7 +1031,10 @@ async def cb_admin_panel(
             return
 
         rows = [
-            [InlineKeyboardButton(text="✏️ Переименовать ранг", callback_data=f"adm:redit:{chat_id}:{lvl}:ren")]
+            [
+                InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"adm:redit:{chat_id}:{lvl}:ren"),
+                InlineKeyboardButton(text="🎨 Значок (смайлик)", callback_data=f"adm:redit:{chat_id}:{lvl}:emo"),
+            ]
         ]
         if lvl not in (MEMBER_RANK_LEVEL, CREATOR_RANK_LEVEL):
             for pk in PERMISSION_KEYS:
@@ -1450,12 +1539,22 @@ async def cb_admin_panel(
         await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
         return
 
-    # ----- Автомодерация: Анти-реклама и Стоп-слова -----
+    # ----- Автомодерация: Анти-бот капча, Анти-реклама, Стоп-слова и Признания -----
     if section == "amod":
         chat = await db.ensure_chat(chat_id)
         if len(parts) >= 4:
             op = parts[3]
-            if op == "ad":
+            if op == "cap":
+                cur_cap = int(chat.get("captcha_enabled", 1))
+                await db.update_chat_fields(chat_id, captcha_enabled=0 if cur_cap else 1)
+                await callback.answer(
+                    "Анти-бот капча выключена ❌" if cur_cap else "Анти-бот капча включена ✅"
+                )
+            elif op == "cnfunban" and len(parts) == 5 and parts[4].isdigit():
+                await db.set_member_fields(chat_id, int(parts[4]), confession_banned=0)
+                await callback.answer("Признания снова разрешены ✅")
+                op = "cnfban"
+            elif op == "ad":
                 await db.update_chat_fields(chat_id, anti_ad_enabled=0 if chat.get("anti_ad_enabled") else 1)
                 await callback.answer("Анти-реклама обновлена ✅")
             elif op == "adact":
@@ -1516,6 +1615,32 @@ async def cb_admin_panel(
                 await db.update_chat_fields(chat_id, automod_exempt_rank=max(1, cur_ex - 1))
                 await callback.answer("Порог иммунитета уменьшен ✅")
 
+            if op == "cnfban":
+                banned = await db.list_confession_banned_members(chat_id)
+                lines = [
+                    f"💌 <b>Запрет анонимных признаний ({len(banned)}):</b>\n",
+                    "Чтобы отключить признания конкретному участнику, откройте его карточку в разделе <b>👤 Участники</b>.\n",
+                ]
+                rows = [
+                    [InlineKeyboardButton(text="👤 Выбрать участника", callback_data=f"adm:users:{chat_id}:0")]
+                ]
+                if not banned:
+                    lines.append("<i>Сейчас никому не запрещено отправлять анонимные признания.</i>")
+                else:
+                    for b in banned[:20]:
+                        buid = int(b["user_id"])
+                        bname = (b.get("nickname") or b.get("full_name") or f"ID {buid}")[:22]
+                        lines.append(f"• {esc(bname)} (<code>{buid}</code>)")
+                        rows.append([
+                            InlineKeyboardButton(
+                                text=f"✅ Разрешить: {bname}",
+                                callback_data=f"adm:amod:{chat_id}:cnfunban:{buid}",
+                            )
+                        ])
+                rows.append([InlineKeyboardButton(text="⬅️ Назад в Автомодерацию", callback_data=f"adm:amod:{chat_id}")])
+                await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+                return
+
             if op == "swlist":
                 words = await db.list_stopwords(chat_id)
                 lines = [f"🤬 <b>Список стоп-слов беседы ({len(words)}):</b>\n"]
@@ -1543,6 +1668,8 @@ async def cb_admin_panel(
 
         chat = await db.ensure_chat(chat_id)
         words = await db.list_stopwords(chat_id)
+        cnf_banned = await db.list_confession_banned_members(chat_id)
+        cap_s = "✅ Вкл" if int(chat.get("captcha_enabled", 1)) == 1 else "❌ Выкл"
         ad_s = "✅ Вкл" if chat.get("anti_ad_enabled") else "❌ Выкл"
         ad_act = AUTOMOD_ACTION_LABELS.get(str(chat.get("anti_ad_action") or "delete"), "🗑 Только удалить")
         wl = str(chat.get("anti_ad_whitelist") or "").strip() or "не задан"
@@ -1552,6 +1679,7 @@ async def cb_admin_panel(
 
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
+                [InlineKeyboardButton(text=f"🤖 Анти-бот капча: {cap_s}", callback_data=f"adm:amod:{chat_id}:cap")],
                 [InlineKeyboardButton(text=f"🚫 Анти-реклама: {ad_s}", callback_data=f"adm:amod:{chat_id}:ad")],
                 [
                     InlineKeyboardButton(text=f"⚖️ Реклама: {ad_act}", callback_data=f"adm:amod:{chat_id}:adact"),
@@ -1562,6 +1690,7 @@ async def cb_admin_panel(
                     InlineKeyboardButton(text=f"⚖️ Слова: {sw_act}", callback_data=f"adm:amod:{chat_id}:swact"),
                     InlineKeyboardButton(text="📋 Управление словами", callback_data=f"adm:amod:{chat_id}:swlist"),
                 ],
+                [InlineKeyboardButton(text=f"💌 Баны признаний ({len(cnf_banned)})", callback_data=f"adm:amod:{chat_id}:cnfban")],
                 [
                     InlineKeyboardButton(text="➖ Иммун.", callback_data=f"adm:amod:{chat_id}:exdec"),
                     InlineKeyboardButton(text=f"🎖 Иммунитет с ранга [{ex_lvl}]", callback_data=f"adm:amod:{chat_id}"),
@@ -1572,12 +1701,14 @@ async def cb_admin_panel(
         )
         await _safe_edit(
             callback,
-            f"🛡 <b>Автомодерация: Анти-реклама и Стоп-слова</b>\n\n"
+            f"🛡 <b>Автомодерация и Защита беседы</b>\n\n"
+            f"• 🤖 Анти-бот капча при входе: <b>{cap_s}</b>\n"
             f"• 🚫 Анти-реклама (ссылки/каналы): <b>{ad_s}</b>\n"
             f"  └ Действие: <b>{ad_act}</b>\n"
             f"  └ Белый список: <code>{esc(wl)}</code>\n"
             f"• 🤬 Фильтр стоп-слов: <b>{sw_s}</b> (слов в базе: <b>{len(words)}</b>)\n"
             f"  └ Действие: <b>{sw_act}</b>\n"
+            f"• 💌 Отключены признания у: <b>{len(cnf_banned)}</b> уч.\n"
             f"• 🎖 Иммунитет: от ранга <b>[{ex_lvl}]</b> и выше (владелец всегда с иммунитетом)",
             kb,
         )
@@ -1933,6 +2064,58 @@ async def fsm_rename_rank(
     await state.clear()
     text, kb = await _render_home(db, chat_id)
     await message.reply(f"✅ Ранг уровня <code>{lvl}</code> переименован в <b>{esc(new_name)}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_rank_emoji)
+async def fsm_set_rank_emoji(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    lvl = int(data["rank_level"])
+    new_emoji = message.text.strip()
+    if not new_emoji or len(new_emoji) > 16:
+        await message.reply("❌ Укажите 1–2 смайлика (до 16 символов) или напишите <code>!отмена</code>.")
+        return
+    ok = await db.update_rank_emoji(chat_id, lvl, new_emoji)
+    await state.clear()
+    rank = await db.get_rank(chat_id, lvl)
+    r_name = esc(rank["name"]) if rank else f"Ранг {lvl}"
+    text, kb = await _render_home(db, chat_id)
+    if ok:
+        await message.reply(
+            f"✅ Значок ранга обновлён: {esc(new_emoji)} <b>{r_name}</b> [<code>{lvl}</code>].\n\n{text}",
+            reply_markup=kb,
+        )
+    else:
+        await message.reply(f"❌ Не удалось обновить значок ранга {lvl}.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.set_user_birthday)
+async def fsm_set_user_birthday(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, data = res
+    uid = int(data["target_uid"])
+    parsed = parse_birthday_ddmm(message.text)
+    if not parsed:
+        await message.reply(
+            "❌ Некорректная дата! Введите день и месяц в формате <code>ДД.ММ</code> (например: <code>15.05</code>) или <code>!отмена</code>."
+        )
+        return
+    day, month = parsed
+    await db.set_birthday(chat_id, uid, day, month)
+    await state.clear()
+    text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+    await message.reply(
+        f"✅ День рождения участника <code>{uid}</code> обновлён: <b>{format_birthday_date(day, month)}</b>.\n\n{text}",
+        reply_markup=kb,
+    )
 
 
 @router.message(AdminInputStates.set_welcome)

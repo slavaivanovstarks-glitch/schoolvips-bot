@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -13,10 +14,11 @@ from aiogram.types import ChatMemberUpdated, Message, User
 
 from config import Config
 from database.db import Database
-from services.permissions import get_telegram_chat_creator_id, has_permission
+from handlers.captcha import start_member_captcha
+from services.permissions import get_telegram_chat_creator_id, has_permission, is_chat_owner
 from utils.command_filter import PrefixCommand
 from utils.constants import BOT_DISPLAY_NAME, DEFAULT_WELCOME_TEXT
-from utils.formatting import esc, user_mention
+from utils.formatting import MSK_TZ, esc, user_mention
 
 logger = logging.getLogger(__name__)
 router = Router(name="welcome")
@@ -91,8 +93,25 @@ async def _send_safe_html(bot: Bot, chat_id: int, text: str, reply_to_message_id
         )
 
 
-async def _send_welcome_for_user(
+async def send_welcome_now(
     bot: Bot, db: Database, chat_id: int, chat_title: str, user: User
+) -> None:
+    """Отправить приветственное сообщение участнику (если приветствие включено)."""
+    chat = await db.ensure_chat(chat_id, title=chat_title)
+    if not chat["welcome_enabled"]:
+        return
+
+    text = await render_welcome_text(bot, db, chat_id, chat_title, user)
+    if text is None:
+        return
+    try:
+        await _send_safe_html(bot, chat_id, text)
+    except TelegramAPIError as exc:
+        logger.warning("Не удалось отправить приветствие в чат %s: %s", chat_id, exc)
+
+
+async def _send_welcome_for_user(
+    bot: Bot, db: Database, config: Config, chat_id: int, chat_title: str, user: User
 ) -> None:
     if user.is_bot:
         return
@@ -109,25 +128,32 @@ async def _send_welcome_for_user(
     chat = await db.ensure_chat(chat_id, title=chat_title)
     await db.ensure_member(chat_id, user.id)
 
-    if not chat["welcome_enabled"]:
-        return
+    # Учитываем вход нового участника в часовой аналитике (МСК)
+    now_msk = datetime.now(MSK_TZ)
+    await db.record_hourly_stat(
+        chat_id, now_msk.strftime("%Y-%m-%d"), now_msk.hour, joins_delta=1
+    )
 
-    text = await render_welcome_text(bot, db, chat_id, chat_title, user)
-    if text is None:
-        return
-    try:
-        await _send_safe_html(bot, chat_id, text)
-    except TelegramAPIError as exc:
-        logger.warning("Не удалось отправить приветствие в чат %s: %s", chat_id, exc)
+    # Анти-бот капча (включена по умолчанию; владелец беседы проходит без проверки)
+    if int(chat.get("captcha_enabled", 1)) == 1:
+        owner = await is_chat_owner(bot, db, config, chat_id, user.id)
+        if not owner:
+            started = await start_member_captcha(bot, db, chat_id, chat_title, user)
+            if started:
+                return
+
+    await send_welcome_now(bot, db, chat_id, chat_title, user)
 
 
 @router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
-async def on_chat_member_joined(event: ChatMemberUpdated, bot: Bot, db: Database) -> None:
-    """Автоприветствие при входе нового участника через обновление chat_member."""
+async def on_chat_member_joined(
+    event: ChatMemberUpdated, bot: Bot, db: Database, config: Config
+) -> None:
+    """Автоприветствие (и анти-бот капча) при входе нового участника через chat_member."""
     if event.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
     user = event.new_chat_member.user
-    await _send_welcome_for_user(bot, db, event.chat.id, event.chat.title or "", user)
+    await _send_welcome_for_user(bot, db, config, event.chat.id, event.chat.title or "", user)
 
 
 @router.my_chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
@@ -158,7 +184,9 @@ async def on_bot_added_to_group(event: ChatMemberUpdated, bot: Bot, db: Database
     F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
     F.new_chat_members,
 )
-async def on_new_chat_members_service_msg(message: Message, bot: Bot, db: Database) -> None:
+async def on_new_chat_members_service_msg(
+    message: Message, bot: Bot, db: Database, config: Config
+) -> None:
     """Резервный обработчик входа новых участников (дедуплицируется с chat_member)."""
     if not message.new_chat_members:
         return
@@ -167,7 +195,9 @@ async def on_new_chat_members_service_msg(message: Message, bot: Bot, db: Databa
             await db.ensure_chat(message.chat.id, title=message.chat.title or "")
             await get_telegram_chat_creator_id(bot, db, message.chat.id)
             continue
-        await _send_welcome_for_user(bot, db, message.chat.id, message.chat.title or "", user)
+        await _send_welcome_for_user(
+            bot, db, config, message.chat.id, message.chat.title or "", user
+        )
 
 
 @router.message(

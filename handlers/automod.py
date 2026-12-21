@@ -26,7 +26,7 @@ _URL_RE = re.compile(
     r"(?:https?://\S+|www\.\S+|(?:t\.me|telegram\.me|vk\.com|discord\.gg|discord\.com/invite|youtu\.be|youtube\.com|clck\.ru)/\S+|\b[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])?\.(?:ru|com|net|org|su|rf|рф|me|gg|io|pro|site|shop|xyz|info|biz|online|store|club|fun)\b)",
     re.IGNORECASE,
 )
-_WORD_RE = re.compile(r"[а-яa-z0-9]+", re.IGNORECASE)
+_WORD_RE = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
 
 _MUTE_PERMS = ChatPermissions(
     can_send_messages=False,
@@ -96,15 +96,16 @@ def detect_ad_violation(message: Message, whitelist_raw: str = "") -> str | None
     return None
 
 
-def detect_stopword_violation(text: str, stopwords: list[str]) -> str | None:
+def detect_stopword_match(text: str, stopwords: list[str]) -> tuple[str, str] | None:
     """
     Проверить текст на запрещённые стоп-слова (без учёта регистра и ё/е).
-    Поддерживает точные слова, фразы с пробелом и префиксный шаблон вида `слово*`.
+    Возвращает кортеж (слово_из_сообщения, правило_стоп_слова) или None.
     """
     if not text or not stopwords:
         return None
     norm = text.lower().replace("ё", "е")
-    tokens = _WORD_RE.findall(norm)
+    orig_tokens = _WORD_RE.findall(text)
+    norm_tokens = [t.lower().replace("ё", "е") for t in orig_tokens]
 
     for raw_sw in stopwords:
         sw = raw_sw.strip().lower().replace("ё", "е")
@@ -112,15 +113,26 @@ def detect_stopword_violation(text: str, stopwords: list[str]) -> str | None:
             continue
         if sw.endswith("*") and len(sw) > 1:
             prefix = sw[:-1]
-            if any(t.startswith(prefix) for t in tokens):
-                return raw_sw.strip()
+            for orig_t, norm_t in zip(orig_tokens, norm_tokens):
+                if norm_t.startswith(prefix):
+                    return orig_t, raw_sw.strip()
         elif " " in sw:
             if sw in norm:
-                return raw_sw.strip()
+                return raw_sw.strip(), raw_sw.strip()
         else:
-            if sw in tokens:
-                return raw_sw.strip()
+            for orig_t, norm_t in zip(orig_tokens, norm_tokens):
+                if norm_t == sw:
+                    return orig_t, raw_sw.strip()
     return None
+
+
+def detect_stopword_violation(text: str, stopwords: list[str]) -> str | None:
+    """
+    Проверить текст на запрещённые стоп-слова (без учёта регистра и ё/е).
+    Поддерживает точные слова, фразы с пробелом и префиксный шаблон вида `слово*`.
+    """
+    match = detect_stopword_match(text, stopwords)
+    return match[1] if match else None
 
 
 class IsAutomodViolation(BaseFilter):
@@ -160,9 +172,15 @@ class IsAutomodViolation(BaseFilter):
             text = message.text or message.caption or ""
             if text:
                 stopwords = await db.list_stopwords(message.chat.id)
-                sw_hit = detect_stopword_violation(text, stopwords)
-                if sw_hit:
-                    return {"automod_kind": "stopwords", "automod_detail": sw_hit}
+                sw_match = detect_stopword_match(text, stopwords)
+                if sw_match:
+                    matched_word, rule_word = sw_match
+                    detail = (
+                        f"«{matched_word}» (фильтр: {rule_word})"
+                        if matched_word.lower() != rule_word.lower()
+                        else f"«{matched_word}»"
+                    )
+                    return {"automod_kind": "stopwords", "automod_detail": detail}
 
         return False
 
@@ -199,7 +217,7 @@ async def on_automod_violation(
     else:
         action = str(chat.get("stopwords_action") or "delete")
         mute_sec = max(60, int(chat.get("stopwords_mute_seconds") or 900))
-        reason = "Запрещённое стоп-слово"
+        reason = f"Запрещённое стоп-слово: {automod_detail}"
         title_badge = "🤬 <b>Стоп-слово</b>"
 
     u_link = user_mention(uid, uname)

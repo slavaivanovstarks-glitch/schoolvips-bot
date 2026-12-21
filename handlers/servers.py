@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 from aiogram import Bot, F, Router
@@ -21,6 +22,7 @@ router = Router(name="servers")
 
 PLAYERS_PER_PAGE = 15
 _REFRESH_COOLDOWN: dict[tuple[int, int], float] = {}  # (chat_id, message_id) -> monotonic
+_BARE_SERVER_RE = re.compile(r"^сервер(?:\s+(\d+))?$", re.IGNORECASE)
 
 
 def _render_server_status(
@@ -270,12 +272,9 @@ async def cmd_remove_server(
     )
 
 
-@router.message(
-    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
-    PrefixCommand("сервер", "серверы", "онлайн", "server"),
-)
-async def cmd_server_status(message: Message, cmd_args: str, db: Database, config: Config) -> None:
-    """!сервер [номер] — показать текущий онлайн, название и список игроков CS 1.6."""
+async def _send_server_status(
+    message: Message, cmd_args: str, db: Database, config: Config
+) -> None:
     servers = await db.list_servers(message.chat.id)
     if not servers:
         await message.reply(
@@ -301,6 +300,26 @@ async def cmd_server_status(message: Message, cmd_args: str, db: Database, confi
         await loading.edit_text(text, reply_markup=kb)
     except TelegramBadRequest:
         await message.reply(text, reply_markup=kb)
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    PrefixCommand("сервер", "серверы", "онлайн", "server"),
+)
+async def cmd_server_status(message: Message, cmd_args: str, db: Database, config: Config) -> None:
+    """!сервер [номер] — показать текущий онлайн, название и список игроков CS 1.6."""
+    await _send_server_status(message, cmd_args, db, config)
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    F.text.func(lambda t: bool(_BARE_SERVER_RE.match((t or "").strip()))),
+)
+async def cmd_bare_server_status(message: Message, db: Database, config: Config) -> None:
+    """Опрос онлайна по слову «сервер» (в любом регистре, без знака !)."""
+    m = _BARE_SERVER_RE.match((message.text or "").strip())
+    arg = m.group(1) if (m and m.group(1)) else ""
+    await _send_server_status(message, arg, db, config)
 
 
 @router.callback_query(F.data.startswith("srv:"))

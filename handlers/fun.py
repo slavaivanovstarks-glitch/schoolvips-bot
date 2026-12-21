@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -363,6 +364,40 @@ async def cmd_rp_list(message: Message) -> None:
     )
 
 
+_CURRENCY_UNITS = frozenset({"sv", "св", "монет", "монеты", "монета", "коинов", "коин"})
+_MALFORMED_AMOUNT_RE = re.compile(r"^[+-]?\d+[^\d\s]+$")
+
+
+def _is_malformed_coin_amount(tokens: list[str]) -> bool:
+    """Определить попытку передать сумму SV с лишними символами (например «10000.» или «500,»)."""
+    if not tokens:
+        return False
+    first = tokens[0]
+    if _MALFORMED_AMOUNT_RE.match(first):
+        return True
+    if first.startswith("-") and first[1:].isdigit():
+        return True
+    if len(tokens) >= 2:
+        unit_clean = tokens[1].lower().rstrip(".,!?;:")
+        if first.isdigit() and tokens[1].lower() not in _CURRENCY_UNITS and (
+            unit_clean in _CURRENCY_UNITS or all(ch in ".,!?;:" for ch in tokens[1])
+        ):
+            return True
+        if not first.isdigit() and unit_clean in _CURRENCY_UNITS:
+            return True
+    return False
+
+
+_INVALID_TRANSFER_FORMAT_MSG = (
+    "❌ <b>Некорректный формат запроса!</b>\n"
+    "Уберите лишние символы рядом с суммой (например, точку или запятую на конце).\n\n"
+    "✅ <b>Правильная форма:</b>\n"
+    "• <code>!передать 10000</code> <i>(ответом на сообщение)</i>\n"
+    "• <code>!передать @user 10000</code>\n"
+    "• <code>!подарить 10000</code> <i>(ответом на сообщение)</i>"
+)
+
+
 @router.message(
     F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
     PrefixCommand("подарить", "подарок"),
@@ -392,9 +427,13 @@ async def cmd_gift(message: Message, cmd_args: str, bot: Bot, db: Database) -> N
     actor_link = user_mention(message.from_user.id, message.from_user.full_name)
     target_link = user_mention(target.user_id, target.full_name)
 
-    # Проверяем, является ли аргумент суммой валюты (например "200" или "200 sv")
+    # Проверяем, является ли аргумент суммой валюты (и отсекаем лишние знаки вроде "10000.")
     tokens = rest.strip().split()
-    if tokens and tokens[0].isdigit() and (len(tokens) == 1 or tokens[1].lower() in ("sv", "св", "монет", "коинов")):
+    if _is_malformed_coin_amount(tokens):
+        await message.reply(_INVALID_TRANSFER_FORMAT_MSG)
+        return
+
+    if tokens and tokens[0].isdigit() and (len(tokens) == 1 or (len(tokens) == 2 and tokens[1].lower() in _CURRENCY_UNITS)):
         amount = int(tokens[0])
         if amount <= 0:
             await message.reply("❌ Сумма подарка должна быть больше нуля.")
@@ -704,11 +743,20 @@ async def cmd_transfer(message: Message, cmd_args: str, bot: Bot, db: Database) 
         return
     target, rest = await resolve_target_user(message, cmd_args, db, bot)
     rest_tokens = rest.strip().split()
-    if not target or not rest_tokens or not rest_tokens[0].isdigit():
+    if not target:
         await message.reply(
             "💸 <b>Использование:</b> ответьте на сообщение или укажите <code>@username</code> и сумму.\n"
-            "<b>Пример:</b> <code>!передать @user 150</code>"
+            "<b>Пример:</b> <code>!передать 10000</code> (ответом) или <code>!передать @user 150</code>"
         )
+        return
+
+    valid_tokens = (
+        bool(rest_tokens)
+        and rest_tokens[0].isdigit()
+        and (len(rest_tokens) == 1 or (len(rest_tokens) == 2 and rest_tokens[1].lower() in _CURRENCY_UNITS))
+    )
+    if not valid_tokens:
+        await message.reply(_INVALID_TRANSFER_FORMAT_MSG)
         return
 
     if target.user_id == message.from_user.id:
