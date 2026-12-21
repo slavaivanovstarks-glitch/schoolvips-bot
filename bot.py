@@ -21,7 +21,11 @@ from config import Config
 from database.db import Database
 from handlers import register_all_routers
 from middlewares.activity import ActivityMiddleware
-from services.scheduler import children_care_worker, punishment_expiration_worker
+from services.scheduler import (
+    birthday_greeting_worker,
+    children_care_worker,
+    punishment_expiration_worker,
+)
 
 logger = logging.getLogger("schoolvips")
 
@@ -45,6 +49,7 @@ async def configure_bot_profile(bot: Bot, config: Config) -> None:
             commands=[
                 BotCommand(command="start", description="О боте SchoolVips | Менеджер"),
                 BotCommand(command="admin", description="Главная админ-панель владельца"),
+                BotCommand(command="confess", description="Отправить анонимное признание в беседу"),
                 BotCommand(command="help", description="Справочник всех команд (!помощь)"),
             ],
             scope=BotCommandScopeAllPrivateChats(),
@@ -94,7 +99,7 @@ async def main() -> None:
 
     await configure_bot_profile(bot, config)
 
-    # Запускаем фоновые планировщики (наказания и уход за детьми)
+    # Запускаем фоновые планировщики (наказания, уход за детьми и поздравления с ДР)
     scheduler_task = asyncio.create_task(
         punishment_expiration_worker(bot, db, interval_seconds=30),
         name="punishment_scheduler",
@@ -102,6 +107,10 @@ async def main() -> None:
     children_task = asyncio.create_task(
         children_care_worker(bot, db, interval_seconds=300),
         name="children_care_scheduler",
+    )
+    birthday_task = asyncio.create_task(
+        birthday_greeting_worker(bot, db, interval_seconds=1800),
+        name="birthday_scheduler",
     )
 
     try:
@@ -118,7 +127,7 @@ async def main() -> None:
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
-        for task in (scheduler_task, children_task):
+        for task in (scheduler_task, children_task, birthday_task):
             task.cancel()
             try:
                 await task
