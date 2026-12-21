@@ -21,6 +21,7 @@ from handlers import (
     crocodile,
     duel,
     fun,
+    gartic,
     gifts,
     guess,
     mafia,
@@ -75,6 +76,7 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(businesses.router)
     dp.include_router(riot.router)
     dp.include_router(court.router)
+    dp.include_router(gartic.router)
     dp.include_router(cases.router)
     dp.include_router(tictactoe.router)
     dp.include_router(poker.router)

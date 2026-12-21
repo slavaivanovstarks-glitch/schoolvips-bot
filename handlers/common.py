@@ -125,6 +125,7 @@ _HELP_SECTIONS: dict[str, tuple[str, str]] = {
         "• <code>!крокодил</code> / <code>!стоп крокодил</code> — объясни загаданное случайное слово чату\n"
         "• <code>!бунт</code> / <code>!стоп бунт</code> — кооперативный ивент «Бунт на зоне!» против Саймона\n"
         "• <code>!суд</code> / <code>!стоп суд</code> — ролевая игра «Суд SchoolVips» с ролями и присяжными\n"
+        "• <code>!гартик</code> / <code>!стоп гартик</code> — игра «Гартик» (рисуй тему в Paint в ЛС + анонимное голосование 1–5 ⭐)\n"
         "• <code>!кейсы</code> / <code>!кейс</code> (250 SV) / <code>!инвентарь</code> — кейсы CS 1.6 и скины\n"
         "• <code>!мафия</code> / <code>!стоп мафия</code> — полноценная Мафия с секретными ролями в ЛС и ночной тишиной\n"
         "• <code>!покер [ставка]</code> — Техасский Холдем (1 победитель забирает весь банк SV!)\n"
@@ -212,6 +213,14 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
                 from handlers.court import join_court_from_deeplink
 
                 res = await join_court_from_deeplink(bot, db, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
+        if len(parts) == 2 and parts[1].startswith("gartic_"):
+            raw_cid = parts[1][7:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.gartic import join_gartic_from_deeplink
+
+                res = await join_gartic_from_deeplink(bot, db, int(raw_cid), message.from_user)
                 await message.reply(res)
                 return
         if len(parts) == 2 and parts[1] == "confess":
