@@ -21,6 +21,7 @@ from config import Config
 from database.db import Database
 from handlers import register_all_routers
 from middlewares.activity import ActivityMiddleware
+from services.gartic_web import start_gartic_web_server
 from services.scheduler import (
     birthday_greeting_worker,
     children_care_worker,
@@ -99,6 +100,16 @@ async def main() -> None:
 
     await configure_bot_profile(bot, config)
 
+    # Запускаем встроенный веб-сервер Mini App Paint для игры «Гартик»
+    gartic_web_runner = await start_gartic_web_server(config.web_port)
+    if config.webapp_url:
+        logger.info("Gartic Paint Mini App URL: %s/gartic/draw", config.webapp_url)
+    else:
+        logger.info(
+            "WEBAPP_URL не задан — Гартик работает в режиме отправки рисунков фото в ЛС "
+            "(для встроенного Paint включите домен на Bothost и укажите WEBAPP_URL)."
+        )
+
     # Запускаем фоновые планировщики (наказания, уход за детьми и поздравления с ДР)
     scheduler_task = asyncio.create_task(
         punishment_expiration_worker(bot, db, interval_seconds=30),
@@ -132,6 +143,11 @@ async def main() -> None:
             try:
                 await task
             except asyncio.CancelledError:
+                pass
+        if gartic_web_runner is not None:
+            try:
+                await gartic_web_runner.cleanup()
+            except Exception:
                 pass
         await bot.session.close()
         await db.close()

@@ -37,6 +37,8 @@ class Config:
     assemblyai_api_key: str = ""
     groq_api_key: str = ""
     openai_api_key: str = ""
+    webapp_url: str = ""
+    web_port: int = 8080
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "Config":
@@ -71,6 +73,20 @@ class Config:
         groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
 
+        raw_webapp = (
+            os.getenv("WEBAPP_URL", "").strip()
+            or os.getenv("BOTHOST_DOMAIN", "").strip()
+            or os.getenv("DOMAIN", "").strip()
+        ).rstrip("/")
+        if raw_webapp and not raw_webapp.startswith(("http://", "https://")):
+            raw_webapp = f"https://{raw_webapp}"
+
+        raw_port = os.getenv("PORT", "").strip() or os.getenv("WEB_PORT", "").strip() or "8080"
+        try:
+            web_port = max(1, min(65535, int(raw_port)))
+        except ValueError:
+            web_port = 8080
+
         return cls(
             bot_token=bot_token,
             owner_ids=owner_ids,
@@ -83,4 +99,6 @@ class Config:
             assemblyai_api_key=assemblyai_api_key,
             groq_api_key=groq_api_key,
             openai_api_key=openai_api_key,
+            webapp_url=raw_webapp,
+            web_port=web_port,
         )
