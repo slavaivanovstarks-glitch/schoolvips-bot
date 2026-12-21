@@ -365,36 +365,62 @@ async def cmd_rp_list(message: Message) -> None:
 
 
 _CURRENCY_UNITS = frozenset({"sv", "св", "монет", "монеты", "монета", "коинов", "коин"})
-_MALFORMED_AMOUNT_RE = re.compile(r"^[+-]?\d+[^\d\s]+$")
+_PURE_ASCII_INT_RE = re.compile(r"^[0-9]+$")
+_LEADING_NUMERIC_RE = re.compile(r"^[^\w\s]*[+-]?\d")
+_HAS_DIGIT_RE = re.compile(r"\d")
 
 
-def _is_malformed_coin_amount(tokens: list[str]) -> bool:
-    """Определить попытку передать сумму SV с лишними символами (например «10000.» или «500,»)."""
+def classify_gift_argument(rest: str) -> tuple[str, int | None]:
+    """
+    Классифицировать аргумент команд !подарить / !передать:
+    - ("transfer", amount) — строго слитное целое число (и опционально валюта SV)
+    - ("invalid", None)    — попытка указать сумму с запятыми, точками, пробелами или знаками
+    - ("rp", None)         — обычный текстовый RP-подарок (например «тортик»)
+    """
+    tokens = (rest or "").strip().split()
     if not tokens:
-        return False
+        return "rp", None
+
     first = tokens[0]
-    if _MALFORMED_AMOUNT_RE.match(first):
-        return True
-    if first.startswith("-") and first[1:].isdigit():
-        return True
-    if len(tokens) >= 2:
-        unit_clean = tokens[1].lower().rstrip(".,!?;:")
-        if first.isdigit() and tokens[1].lower() not in _CURRENCY_UNITS and (
-            unit_clean in _CURRENCY_UNITS or all(ch in ".,!?;:" for ch in tokens[1])
-        ):
-            return True
-        if not first.isdigit() and unit_clean in _CURRENCY_UNITS:
-            return True
-    return False
+    first_is_pure_int = bool(_PURE_ASCII_INT_RE.fullmatch(first))
+
+    # 1. Валидная слитная сумма: "1000000" или "1000000 sv"
+    if first_is_pure_int and (
+        len(tokens) == 1
+        or (len(tokens) == 2 and tokens[1].lower() in _CURRENCY_UNITS)
+    ):
+        return "transfer", int(first)
+
+    # 2. Если аргумент начинается с цифры / знака с цифрой (например "1000,000", "1 000 000", "10000.", "-500")
+    if _LEADING_NUMERIC_RE.match(first):
+        if not first_is_pure_int:
+            return "invalid", None
+        # Первое слово — чистые цифры, но после него есть ещё токены:
+        # отсекаем пробелы внутри числа ("1 000 000"), знаки ("1000 .", "1000 , 000"), валюту со знаками ("1000 sv.")
+        for extra in tokens[1:]:
+            extra_clean = extra.lower().rstrip(".,!?;:")
+            if _HAS_DIGIT_RE.search(extra):
+                return "invalid", None
+            if extra_clean in _CURRENCY_UNITS:
+                return "invalid", None
+            if not extra[0].isalpha():
+                return "invalid", None
+
+    # 3. Если указана валюта (например "много sv" или "1000,000 sv")
+    for tok in tokens[1:]:
+        if tok.lower().rstrip(".,!?;:") in _CURRENCY_UNITS:
+            return "invalid", None
+
+    return "rp", None
 
 
 _INVALID_TRANSFER_FORMAT_MSG = (
-    "❌ <b>Некорректный формат запроса!</b>\n"
-    "Уберите лишние символы рядом с суммой (например, точку или запятую на конце).\n\n"
+    "❌ <b>Некорректный формат суммы!</b>\n"
+    "Сумма должна быть написана <b>слитно, только цифрами</b> — без пробелов, запятых, точек и других знаков.\n\n"
     "✅ <b>Правильная форма:</b>\n"
-    "• <code>!передать 10000</code> <i>(ответом на сообщение)</i>\n"
-    "• <code>!передать @user 10000</code>\n"
-    "• <code>!подарить 10000</code> <i>(ответом на сообщение)</i>"
+    "• <code>!передать 1000000</code> <i>(ответом на сообщение)</i>\n"
+    "• <code>!передать @user 1000000</code>\n"
+    "• <code>!подарить 1000000</code> <i>(ответом на сообщение)</i>"
 )
 
 
@@ -427,14 +453,14 @@ async def cmd_gift(message: Message, cmd_args: str, bot: Bot, db: Database) -> N
     actor_link = user_mention(message.from_user.id, message.from_user.full_name)
     target_link = user_mention(target.user_id, target.full_name)
 
-    # Проверяем, является ли аргумент суммой валюты (и отсекаем лишние знаки вроде "10000.")
-    tokens = rest.strip().split()
-    if _is_malformed_coin_amount(tokens):
+    # Проверяем, является ли аргумент суммой валюты (строго слитные цифры, без запятых/точек/пробелов!)
+    kind, parsed_amount = classify_gift_argument(rest)
+    if kind == "invalid":
         await message.reply(_INVALID_TRANSFER_FORMAT_MSG)
         return
 
-    if tokens and tokens[0].isdigit() and (len(tokens) == 1 or (len(tokens) == 2 and tokens[1].lower() in _CURRENCY_UNITS)):
-        amount = int(tokens[0])
+    if kind == "transfer" and parsed_amount is not None:
+        amount = parsed_amount
         if amount <= 0:
             await message.reply("❌ Сумма подарка должна быть больше нуля.")
             return
@@ -742,7 +768,6 @@ async def cmd_transfer(message: Message, cmd_args: str, bot: Bot, db: Database) 
     if not message.from_user:
         return
     target, rest = await resolve_target_user(message, cmd_args, db, bot)
-    rest_tokens = rest.strip().split()
     if not target:
         await message.reply(
             "💸 <b>Использование:</b> ответьте на сообщение или укажите <code>@username</code> и сумму.\n"
@@ -750,12 +775,8 @@ async def cmd_transfer(message: Message, cmd_args: str, bot: Bot, db: Database) 
         )
         return
 
-    valid_tokens = (
-        bool(rest_tokens)
-        and rest_tokens[0].isdigit()
-        and (len(rest_tokens) == 1 or (len(rest_tokens) == 2 and rest_tokens[1].lower() in _CURRENCY_UNITS))
-    )
-    if not valid_tokens:
+    kind, parsed_amount = classify_gift_argument(rest)
+    if kind != "transfer" or parsed_amount is None:
         await message.reply(_INVALID_TRANSFER_FORMAT_MSG)
         return
 
@@ -763,7 +784,7 @@ async def cmd_transfer(message: Message, cmd_args: str, bot: Bot, db: Database) 
         await message.reply("😄 Нельзя перевести монеты самому себе.")
         return
 
-    amount = int(rest_tokens[0])
+    amount = parsed_amount
     if amount <= 0:
         await message.reply("❌ Сумма должна быть больше нуля.")
         return
