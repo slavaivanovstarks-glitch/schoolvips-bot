@@ -9,6 +9,9 @@ from types import SimpleNamespace
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from database.db import Database
@@ -19,6 +22,10 @@ from utils.constants import CONFESSION_COOLDOWN_SECONDS
 from utils.formatting import esc, format_duration_ru
 
 router = Router(name="confessions")
+
+
+class ConfessionStates(StatesGroup):
+    waiting_text = State()
 
 # Временное хранилище текста признания при выборе беседы: token -> (user_id, text, created_mono)
 _PENDING_CONFESSIONS: dict[str, tuple[int, str, float]] = {}
@@ -148,7 +155,11 @@ async def _publish_confession(
 
 @router.message(
     F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
-    PrefixCommand("признание", "анонимка", "признания", "confess"),
+    PrefixCommand("признание", "анонимка", "признания", "confess", prefixes=("!", "/")),
+)
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    Command("confess"),
 )
 async def cmd_confess_in_group(message: Message, bot: Bot) -> None:
     """Напоминание в беседе: анонимные признания отправляются через ЛС боту."""
@@ -170,21 +181,16 @@ async def cmd_confess_in_group(message: Message, bot: Bot) -> None:
     await message.reply(
         "💌 <b>Анонимные признания SchoolVips</b>\n\n"
         "Чтобы ваше признание осталось анонимным, напишите боту в <b>личные сообщения</b>:\n"
-        "<code>!признание Ваш текст признания</code>\n\n"
+        "<code>/confess Ваш текст признания</code> или <code>!признание Ваш текст</code>\n\n"
         "<i>Бот опубликует сообщение в беседу без указания вашего имени. "
         "Оскорбления, реклама и троллинг запрещены — владелец может отключить доступ нарушителю.</i>",
         reply_markup=kb,
     )
 
 
-@router.message(
-    F.chat.type == ChatType.PRIVATE,
-    PrefixCommand("признание", "анонимка", "confess"),
-)
-async def cmd_confess_in_dm(
-    message: Message, cmd_args: str, bot: Bot, db: Database
+async def _handle_confession_text(
+    message: Message, raw_text: str, bot: Bot, db: Database, state: FSMContext
 ) -> None:
-    """!признание <текст> (в ЛС боту) — отправить анонимное признание в беседу."""
     if not message.from_user:
         return
     uid = message.from_user.id
@@ -197,23 +203,31 @@ async def cmd_confess_in_dm(
         uname,
     )
 
-    text = cmd_args.strip()
+    text = raw_text.strip()
     if not text:
+        await state.set_state(ConfessionStates.waiting_text)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(text="✖️ Отмена", callback_data="cnf:cancel_fsm")
+            ]]
+        )
         await message.reply(
             "💌 <b>Отправка анонимного признания</b>\n\n"
-            "Напишите в одном сообщении:\n"
-            "<code>!признание Ваш анонимный текст</code>\n\n"
-            "<i>Длина текста: от 5 до 600 символов. Перезарядка: 10 минут.</i>"
+            "Просто напишите <b>текст вашего признания следующим сообщением</b> (от 5 до 600 символов)!\n\n"
+            "<i>Также можно отправлять сразу одной строкой: <code>/confess Ваш текст</code> или <code>!признание Ваш текст</code>.\n"
+            "Перезарядка: 10 минут.</i>",
+            reply_markup=kb,
         )
         return
 
     if len(text) < 5:
-        await message.reply("❌ Признание слишком короткое (минимум 5 символов).")
+        await message.reply("❌ Признание слишком короткое (минимум 5 символов). Попробуйте написать подробнее:")
         return
     if len(text) > 600:
-        await message.reply("❌ Признание слишком длинное (максимум 600 символов).")
+        await message.reply("❌ Признание слишком длинное (максимум 600 символов). Сократите текст и отправьте снова:")
         return
 
+    await state.clear()
     chats = await db.list_user_chats_for_confession(uid)
     if not chats:
         await message.reply(
@@ -250,12 +264,63 @@ async def cmd_confess_in_dm(
     )
 
 
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    Command("confess"),
+)
+async def cmd_confess_slash_dm(
+    message: Message, command: CommandObject, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    """/confess [текст] (в ЛС боту) — отправить анонимное признание."""
+    await _handle_confession_text(message, command.args or "", bot, db, state)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    PrefixCommand("признание", "анонимка", "confess", prefixes=("!", "/")),
+)
+async def cmd_confess_in_dm(
+    message: Message, cmd_args: str, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    """!признание [текст] / !анонимка [текст] (в ЛС боту) — отправить анонимное признание."""
+    await _handle_confession_text(message, cmd_args, bot, db, state)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    ConfessionStates.waiting_text,
+    F.text,
+    ~F.text.startswith("/"),
+)
+async def fsm_confess_text_input(
+    message: Message, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    """Принять текст анонимного признания после вызова /confess без аргументов."""
+    raw = (message.text or "").strip()
+    if raw.lower() in ("отмена", "!отмена", "cancel"):
+        await state.clear()
+        await message.reply("✖️ Отправка анонимного признания отменена.")
+        return
+    await _handle_confession_text(message, raw, bot, db, state)
+
+
 @router.callback_query(F.data.startswith("cnf:"))
-async def cb_confess_choose_chat(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+async def cb_confess_choose_chat(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
+) -> None:
     if not callback.from_user or not callback.data or not callback.message:
         return
     parts = callback.data.split(":")
     action = parts[1] if len(parts) >= 2 else ""
+
+    if action == "cancel_fsm":
+        await state.clear()
+        try:
+            await callback.message.edit_text("✖️ Отправка анонимного признания отменена.")
+        except TelegramAPIError:
+            pass
+        await callback.answer()
+        return
 
     if action == "cancel" and len(parts) == 3:
         _PENDING_CONFESSIONS.pop(parts[2], None)
