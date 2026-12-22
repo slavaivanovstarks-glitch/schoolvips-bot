@@ -58,6 +58,7 @@ from utils.formatting import (
     user_mention,
     xp_for_level,
 )
+from utils.profanity import DEFAULT_RUSSIAN_PROFANITY_WORDS
 
 router = Router(name="admin_panel")
 _PET_LIST: list[PetSpecies] = list(PET_CATALOG.values())
@@ -86,6 +87,7 @@ class AdminInputStates(StatesGroup):
     set_riot_reward = State()
     set_ad_whitelist = State()
     add_stopwords = State()
+    remove_stopword = State()
     set_log_chat = State()
     add_log_recipient = State()
     restore_db = State()
@@ -251,6 +253,8 @@ async def _render_user_card(
     )
     cnf_banned = int(m.get("confession_banned") or 0) == 1
     cnf_str = "❌ Отключены" if cnf_banned else "✅ Разрешены"
+    am_exempt = int(m.get("automod_exempt") or 0) == 1
+    am_ex_str = "✅ Есть (не проверяется)" if am_exempt else "❌ Нет (по рангу)"
 
     text = (
         f"👤 <b>Карточка участника (Админ-панель)</b>\n\n"
@@ -260,6 +264,7 @@ async def _render_user_card(
         f"💰 Баланс: <b>{format_coins(m['balance'])}</b>\n"
         f"🎂 День рождения: <b>{esc(bday_str)}</b>\n"
         f"💌 Анонимные признания: <b>{cnf_str}</b>\n"
+        f"🛡 Иммунитет от анти-мата/рекламы: <b>{am_ex_str}</b>\n"
         f"🐾 Питомец: <b>{pet_str}</b>\n"
         f"💍 Брак: {mar_str}\n"
         f"🎭 Роль в след. Мафии: <b>{pre_role_str}</b>\n"
@@ -286,6 +291,12 @@ async def _render_user_card(
                 InlineKeyboardButton(
                     text=("💌 Признания: ❌ Выкл" if cnf_banned else "💌 Признания: ✅ Вкл"),
                     callback_data=f"adm:ucnf:{chat_id}:{uid}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=("🛡 Иммун. анти-мата: ✅ Да" if am_exempt else "🛡 Иммун. анти-мата: ❌ Нет"),
+                    callback_data=f"adm:uamex:{chat_id}:{uid}",
                 ),
             ],
             [
@@ -946,6 +957,21 @@ async def cb_admin_panel(
         await _safe_edit(callback, text, kb)
         return
 
+    # ----- Персональный иммунитет от анти-мата и анти-рекламы -----
+    if section == "uamex" and len(parts) >= 4:
+        uid = int(parts[3])
+        m = await db.ensure_member(chat_id, uid)
+        new_ex = 0 if int(m.get("automod_exempt") or 0) == 1 else 1
+        await db.set_member_fields(chat_id, uid, automod_exempt=new_ex)
+        await callback.answer(
+            "Выдан персональный иммунитет от анти-мата/рекламы ✅"
+            if new_ex
+            else "Персональный иммунитет снят ❌"
+        )
+        text, kb = await _render_user_card(bot, db, config, chat_id, uid)
+        await _safe_edit(callback, text, kb)
+        return
+
     # ----- Управление рангами -----
     if section == "ranks":
         ranks = await db.get_ranks(chat_id, ascending=False)
@@ -1591,11 +1617,27 @@ async def cb_admin_panel(
                     callback,
                     "🤬 <b>Добавление стоп-слов</b>\n\n"
                     "Отправьте запрещённые слова или фразы через запятую или с новой строки.\n"
-                    "<i>Подсказка: звёздочка в конце (<code>казин*</code>) ловит все однокоренные слова!</i>",
-                    _cancel_kb(chat_id, f"adm:amod:{chat_id}"),
+                    "<i>Подсказка: звёздочка в конце (<code>нах*</code>) учитывает встроенный словарь мирных исключений (например «находить» НЕ удаляется!).</i>",
+                    _cancel_kb(chat_id, f"adm:amod:{chat_id}:swlist:0"),
                 )
                 return
-            elif op == "swdel" and len(parts) == 5 and parts[4].isdigit():
+            elif op == "swrem":
+                await state.set_state(AdminInputStates.remove_stopword)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "🔍 <b>Удалить стоп-слово текстом</b>\n\n"
+                    "Отправьте точное слово (или несколько слов через запятую), которые нужно убрать из списка:",
+                    _cancel_kb(chat_id, f"adm:amod:{chat_id}:swlist:0"),
+                )
+                return
+            elif op == "swpreset":
+                added = await db.add_stopwords(
+                    chat_id, list(DEFAULT_RUSSIAN_PROFANITY_WORDS), callback.from_user.id
+                )
+                await callback.answer(f"Загружено {added} матерных слов в базу ✅", show_alert=True)
+                op = "swlist"
+            elif op == "swdel" and len(parts) >= 5 and parts[4].isdigit():
                 words = await db.list_stopwords(chat_id)
                 idx_w = int(parts[4])
                 if 0 <= idx_w < len(words):
@@ -1606,6 +1648,10 @@ async def cb_admin_panel(
                 await db.clear_stopwords(chat_id)
                 await callback.answer("Все стоп-слова очищены 🗑")
                 op = "swlist"
+            elif op == "exdel" and len(parts) == 5 and parts[4].isdigit():
+                await db.set_member_fields(chat_id, int(parts[4]), automod_exempt=0)
+                await callback.answer("Персональный иммунитет снят ❌")
+                op = "exusers"
             elif op == "exinc":
                 cur_ex = int(chat.get("automod_exempt_rank", 1))
                 await db.update_chat_fields(chat_id, automod_exempt_rank=min(CREATOR_RANK_LEVEL, cur_ex + 1))
@@ -1614,6 +1660,33 @@ async def cb_admin_panel(
                 cur_ex = int(chat.get("automod_exempt_rank", 1))
                 await db.update_chat_fields(chat_id, automod_exempt_rank=max(1, cur_ex - 1))
                 await callback.answer("Порог иммунитета уменьшен ✅")
+
+            if op == "exusers":
+                exempt_list = await db.list_automod_exempt_members(chat_id)
+                lines = [
+                    f"🛡 <b>Персональный иммунитет от анти-мата/рекламы ({len(exempt_list)}):</b>\n",
+                    "Эти участники НЕ проверяются анти-матом и анти-рекламой даже без ранга.\n"
+                    "Чтобы выдать иммунитет новому игроку — откройте его в <b>👤 Участники</b>.\n",
+                ]
+                rows = [
+                    [InlineKeyboardButton(text="👤 Выбрать участника для выдачи", callback_data=f"adm:users:{chat_id}:0")]
+                ]
+                if not exempt_list:
+                    lines.append("<i>Персональный иммунитет пока никому не выдан.</i>")
+                else:
+                    for ex_u in exempt_list[:20]:
+                        euid = int(ex_u["user_id"])
+                        ename = (ex_u.get("nickname") or ex_u.get("full_name") or f"ID {euid}")[:22]
+                        lines.append(f"• {esc(ename)} (<code>{euid}</code>)")
+                        rows.append([
+                            InlineKeyboardButton(
+                                text=f"❌ Снять иммунитет: {ename}",
+                                callback_data=f"adm:amod:{chat_id}:exdel:{euid}",
+                            )
+                        ])
+                rows.append([InlineKeyboardButton(text="⬅️ Назад в Автомодерацию", callback_data=f"adm:amod:{chat_id}")])
+                await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+                return
 
             if op == "cnfban":
                 banned = await db.list_confession_banned_members(chat_id)
@@ -1643,24 +1716,67 @@ async def cb_admin_panel(
 
             if op == "swlist":
                 words = await db.list_stopwords(chat_id)
-                lines = [f"🤬 <b>Список стоп-слов беседы ({len(words)}):</b>\n"]
+                per_page = 12
+                sw_page = 0
+                if parts[3] == "swlist" and len(parts) == 5 and parts[4].isdigit():
+                    sw_page = int(parts[4])
+                elif parts[3] == "swdel" and len(parts) == 6 and parts[5].isdigit():
+                    sw_page = int(parts[5])
+                total_pages = max(1, (len(words) + per_page - 1) // per_page)
+                sw_page = max(0, min(sw_page, total_pages - 1))
+                start_i = sw_page * per_page
+                chunk = words[start_i : start_i + per_page]
+
+                lines = [
+                    f"🤬 <b>Список стоп-слов беседы ({len(words)} шт.)</b> — стр. {sw_page + 1}/{total_pages}\n",
+                    "<i>Словарь безопасных исключений активен (мирные слова вроде «находить» не удаляются).</i>\n",
+                ]
                 rows = [
-                    [InlineKeyboardButton(text="➕ Добавить стоп-слова", callback_data=f"adm:amod:{chat_id}:swadd")]
+                    [
+                        InlineKeyboardButton(text="➕ Добавить слова", callback_data=f"adm:amod:{chat_id}:swadd"),
+                        InlineKeyboardButton(text="🔍 Удалить текстом", callback_data=f"adm:amod:{chat_id}:swrem"),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text=f"🤬 Загрузить базу мата ({len(DEFAULT_RUSSIAN_PROFANITY_WORDS)} слов)",
+                            callback_data=f"adm:amod:{chat_id}:swpreset",
+                        )
+                    ],
                 ]
                 if not words:
-                    lines.append("<i>Список пуст.</i>")
+                    lines.append("<i>Список пуст. Нажмите «Загрузить базу мата» или добавьте слова вручную.</i>")
                 else:
-                    lines.append(", ".join(f"<code>{esc(w)}</code>" for w in words[:40]))
+                    lines.append(", ".join(f"<code>{esc(w)}</code>" for w in chunk))
                     pair = []
-                    for i, w in enumerate(words[:16]):
+                    for offset_i, w in enumerate(chunk):
+                        real_idx = start_i + offset_i
                         pair.append(
-                            InlineKeyboardButton(text=f"🗑 {w[:18]}", callback_data=f"adm:amod:{chat_id}:swdel:{i}")
+                            InlineKeyboardButton(
+                                text=f"🗑 {w[:18]}",
+                                callback_data=f"adm:amod:{chat_id}:swdel:{real_idx}:{sw_page}",
+                            )
                         )
                         if len(pair) == 2:
                             rows.append(pair)
                             pair = []
                     if pair:
                         rows.append(pair)
+                    if total_pages > 1:
+                        nav = []
+                        if sw_page > 0:
+                            nav.append(
+                                InlineKeyboardButton(
+                                    text="◀️ Назад", callback_data=f"adm:amod:{chat_id}:swlist:{sw_page - 1}"
+                                )
+                            )
+                        if sw_page + 1 < total_pages:
+                            nav.append(
+                                InlineKeyboardButton(
+                                    text="Вперёд ▶️", callback_data=f"adm:amod:{chat_id}:swlist:{sw_page + 1}"
+                                )
+                            )
+                        if nav:
+                            rows.append(nav)
                     rows.append([InlineKeyboardButton(text="💥 Очистить все стоп-слова", callback_data=f"adm:amod:{chat_id}:swclr")])
                 rows.append([InlineKeyboardButton(text="⬅️ Назад в Автомодерацию", callback_data=f"adm:amod:{chat_id}")])
                 await _safe_edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
@@ -1669,6 +1785,7 @@ async def cb_admin_panel(
         chat = await db.ensure_chat(chat_id)
         words = await db.list_stopwords(chat_id)
         cnf_banned = await db.list_confession_banned_members(chat_id)
+        exempt_users = await db.list_automod_exempt_members(chat_id)
         cap_s = "✅ Вкл" if int(chat.get("captcha_enabled", 1)) == 1 else "❌ Выкл"
         ad_s = "✅ Вкл" if chat.get("anti_ad_enabled") else "❌ Выкл"
         ad_act = AUTOMOD_ACTION_LABELS.get(str(chat.get("anti_ad_action") or "delete"), "🗑 Только удалить")
@@ -1688,9 +1805,12 @@ async def cb_admin_panel(
                 [InlineKeyboardButton(text=f"🤬 Стоп-слова ({len(words)}): {sw_s}", callback_data=f"adm:amod:{chat_id}:sw")],
                 [
                     InlineKeyboardButton(text=f"⚖️ Слова: {sw_act}", callback_data=f"adm:amod:{chat_id}:swact"),
-                    InlineKeyboardButton(text="📋 Управление словами", callback_data=f"adm:amod:{chat_id}:swlist"),
+                    InlineKeyboardButton(text="📋 Управление словами", callback_data=f"adm:amod:{chat_id}:swlist:0"),
                 ],
-                [InlineKeyboardButton(text=f"💌 Баны признаний ({len(cnf_banned)})", callback_data=f"adm:amod:{chat_id}:cnfban")],
+                [
+                    InlineKeyboardButton(text=f"💌 Баны признаний ({len(cnf_banned)})", callback_data=f"adm:amod:{chat_id}:cnfban"),
+                    InlineKeyboardButton(text=f"🛡 Иммун. игроков ({len(exempt_users)})", callback_data=f"adm:amod:{chat_id}:exusers"),
+                ],
                 [
                     InlineKeyboardButton(text="➖ Иммун.", callback_data=f"adm:amod:{chat_id}:exdec"),
                     InlineKeyboardButton(text=f"🎖 Иммунитет с ранга [{ex_lvl}]", callback_data=f"adm:amod:{chat_id}"),
@@ -1709,7 +1829,8 @@ async def cb_admin_panel(
             f"• 🤬 Фильтр стоп-слов: <b>{sw_s}</b> (слов в базе: <b>{len(words)}</b>)\n"
             f"  └ Действие: <b>{sw_act}</b>\n"
             f"• 💌 Отключены признания у: <b>{len(cnf_banned)}</b> уч.\n"
-            f"• 🎖 Иммунитет: от ранга <b>[{ex_lvl}]</b> и выше (владелец всегда с иммунитетом)",
+            f"• 🛡 Персональный иммунитет выдан: <b>{len(exempt_users)}</b> уч.\n"
+            f"• 🎖 Иммунитет по рангу: от <b>[{ex_lvl}]</b> и выше (владелец всегда с иммунитетом)",
             kb,
         )
         return
@@ -2378,6 +2499,26 @@ async def fsm_add_stopwords(
     await state.clear()
     text, kb = await _render_home(db, chat_id)
     await message.reply(f"✅ Добавлено новых стоп-слов: <b>{added}</b>.\n\n{text}", reply_markup=kb)
+
+
+@router.message(AdminInputStates.remove_stopword)
+async def fsm_remove_stopword(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    import re as _re
+
+    words = [w.strip() for w in _re.split(r"[,;\n]+", message.text) if w.strip()]
+    removed = 0
+    for w in words:
+        if await db.remove_stopword(chat_id, w):
+            removed += 1
+    await state.clear()
+    text, kb = await _render_home(db, chat_id)
+    await message.reply(f"🗑 Удалено стоп-слов из списка: <b>{removed}</b>.\n\n{text}", reply_markup=kb)
 
 
 @router.message(AdminInputStates.set_log_chat)

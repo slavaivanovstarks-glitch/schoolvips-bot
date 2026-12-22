@@ -17,6 +17,7 @@ from database.db import Database
 from services.admin_log import send_moderation_log
 from services.permissions import get_effective_rank, is_chat_owner
 from utils.formatting import esc, format_duration_ru, user_mention
+from utils.profanity import is_safe_exception_word, normalize_token_for_antimat
 
 logger = logging.getLogger(__name__)
 router = Router(name="automod")
@@ -98,23 +99,26 @@ def detect_ad_violation(message: Message, whitelist_raw: str = "") -> str | None
 
 def detect_stopword_match(text: str, stopwords: list[str]) -> tuple[str, str] | None:
     """
-    Проверить текст на запрещённые стоп-слова (без учёта регистра и ё/е).
+    Проверить текст на запрещённые стоп-слова (без учёта регистра, ё/е и латинских букв-двойников).
+    Для префиксных правил вида «нах*» учитывается словарь безопасных исключений (находить, находка и т.д.).
     Возвращает кортеж (слово_из_сообщения, правило_стоп_слова) или None.
     """
     if not text or not stopwords:
         return None
     norm = text.lower().replace("ё", "е")
     orig_tokens = _WORD_RE.findall(text)
-    norm_tokens = [t.lower().replace("ё", "е") for t in orig_tokens]
+    norm_tokens = [normalize_token_for_antimat(t) for t in orig_tokens]
 
     for raw_sw in stopwords:
-        sw = raw_sw.strip().lower().replace("ё", "е")
+        sw = normalize_token_for_antimat(raw_sw.strip())
         if not sw:
             continue
         if sw.endswith("*") and len(sw) > 1:
             prefix = sw[:-1]
             for orig_t, norm_t in zip(orig_tokens, norm_tokens):
                 if norm_t.startswith(prefix):
+                    if is_safe_exception_word(norm_t):
+                        continue
                     return orig_t, raw_sw.strip()
         elif " " in sw:
             if sw in norm:
@@ -155,8 +159,11 @@ class IsAutomodViolation(BaseFilter):
         if not anti_ad_on and not sw_on:
             return False
 
-        # Владелец беседы и участники с рангом >= automod_exempt_rank имеют иммунитет
+        # Владелец беседы, игроки с персональным иммунитетом и ранги >= automod_exempt_rank имеют иммунитет
         if await is_chat_owner(bot, db, config, message.chat.id, message.from_user.id):
+            return False
+        member = await db.ensure_member(message.chat.id, message.from_user.id)
+        if int(member.get("automod_exempt") or 0) == 1:
             return False
         exempt_lvl = int(chat.get("automod_exempt_rank", 1))
         rank = await get_effective_rank(bot, db, config, message.chat.id, message.from_user.id)

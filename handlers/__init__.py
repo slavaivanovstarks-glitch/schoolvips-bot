@@ -7,8 +7,10 @@ from aiogram import Dispatcher
 from handlers import (
     achievements,
     admin_panel,
+    aim_trainer,
     analytics,
     automod,
+    battleship,
     birthdays,
     blackjack,
     businesses,
@@ -29,6 +31,7 @@ from handlers import (
     mines,
     moderation,
     pets,
+    phone,
     poker,
     quotes,
     ranks,
@@ -77,6 +80,9 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(riot.router)
     dp.include_router(court.router)
     dp.include_router(gartic.router)
+    dp.include_router(phone.router)
+    dp.include_router(battleship.router)
+    dp.include_router(aim_trainer.router)
     dp.include_router(cases.router)
     dp.include_router(tictactoe.router)
     dp.include_router(poker.router)

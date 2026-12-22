@@ -13,7 +13,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from config import Config
 from database.db import Database
 from handlers.birthdays import format_birthday_date
-from services.permissions import get_effective_rank, has_permission
+from services.permissions import get_effective_rank, has_permission, is_chat_owner
 from services.target_resolver import resolve_target_user
 from services.weather import fetch_weather
 from utils.command_filter import PrefixCommand
@@ -48,155 +48,199 @@ router = Router(name="common")
 # ==============================================================================
 _HELP_SECTIONS: dict[str, tuple[str, str]] = {
     "general": (
-        "📌 Общее и профиль",
-        "• <code>!помощь</code> — это меню команд\n"
-        "• <code>!приветствие</code> — показать приветствие беседы\n"
-        "• <code>!правила</code> — правила беседы SchoolVips\n"
-        "• <code>!профиль</code> / <code>!кто я</code> — ваша карточка участника\n"
-        "• <code>!ачивки</code> — система достижений и наград SV / XP\n"
-        "• <code>+цитата</code> (ответом) / <code>!цитата</code> / <code>!цитаты</code> / <code>!-цитата ID</code> — цитатник беседы\n"
-        "• <code>!др ДД.ММ</code> (одноразово) / <code>!ближайшие др</code> — календарь дней рождения\n"
-        "• <code>!признание &lt;текст&gt;</code> (в ЛС боту) — анонимное признание в беседу\n"
-        "• <code>+ник &lt;никнейм&gt;</code> / <code>-ник</code> — установить / удалить свой ник\n"
-        "• <code>!ник</code> (ответом, <code>@user</code> или <code>ID</code>) • <code>!ники</code> — список ников\n"
-        "• <code>!погода &lt;город&gt;</code> — текущая погода в городе\n"
-        "• <code>!топ</code> — рейтинги (опыт, богачи, актив, репутация, КНБ)\n"
-        "• <code>!заметки</code> — список сохранённых заметок (вызов через <code>!имя</code>)\n"
-        "• Ответ <code>+</code> или <code>спасибо</code> на сообщение — выдать +1 репутацию\n"
-        "• <code>!кто админ</code> — состав администрации беседы",
+        "📌 Общее, профиль и общение",
+        "<b>🪪 Профиль и рейтинги</b>\n"
+        "<blockquote>"
+        "🔹 <code>!профиль</code> / <code>!кто я</code> — карточка участника\n"
+        "🔹 <code>!ачивки</code> — достижения и награды SV / XP\n"
+        "🔹 <code>!топ</code> — рейтинги (опыт, богачи, актив, реп, КНБ)\n"
+        "🔹 <code>!кто админ</code> — состав администрации беседы"
+        "</blockquote>\n"
+        "<b>🏷 Ники, Цитаты и Дни рождения</b>\n"
+        "<blockquote>"
+        "🔹 <code>+ник &lt;имя&gt;</code> / <code>-ник</code> — поставить / снять ник\n"
+        "🔹 <code>!ник</code> / <code>!ники</code> — узнать ник или весь список\n"
+        "🔹 <code>+цитата</code> <i>(ответом)</i> • <code>!цитата</code> • <code>!цитаты</code> • <code>!-цитата №</code>\n"
+        "🔹 <code>!др ДД.ММ</code> <i>(один раз!)</i> • <code>!ближайшие др</code>"
+        "</blockquote>\n"
+        "<b>💬 Общение и полезное</b>\n"
+        "<blockquote>"
+        "🔹 <code>/confess</code> / <code>!признание</code> <i>(в ЛС боту)</i> — анонимка в чат\n"
+        "🔹 <code>!погода &lt;город&gt;</code> — текущая погода\n"
+        "🔹 <code>!приветствие</code> • <code>!правила</code> • <code>!заметки</code>\n"
+        "🔹 Ответ <code>+</code> или <code>спасибо</code> — выдать <b>+1 ❤️</b> к репутации"
+        "</blockquote>",
     ),
     "mod": (
-        "🛡 Админские команды и модерация",
-        "• <code>!кик [причина]</code> — исключить участника из беседы\n"
-        "• <code>!бан [срок | навсегда] [причина]</code> — заблокировать на время или навсегда\n"
-        "  <i>Примеры: <code>!бан 1д оск</code>, <code>!бан навсегда реклама</code></i>\n"
-        "• <code>!разбан</code> — снять бан • <code>!банлист</code> — список банов\n"
-        "• <code>!мут &lt;срок&gt; [причина]</code> — запретить писать на срок (от 1м до 30д; <b>навсегда нельзя!</b>)\n"
-        "• <code>!размут</code> — снять мут • <code>!мутлист</code> — список мутов\n"
-        "• <code>!удалить</code> (ответом) — удалить сообщение для всех\n"
-        "• <code>!пред [причина]</code> / <code>!снять пред</code> / <code>!преды</code> — предупреждения\n"
-        "• <code>!история</code> — история нарушений участника\n"
-        "• <code>!закрепить</code> / <code>!открепить</code> — работа с закрепом\n"
-        "• <code>!чат закрыть</code> / <code>!чат открыть</code> — режим тишины\n"
-        "• <code>!общий сбор [текст]</code> — уведомить всех участников беседы (право задаётся рангу)\n"
-        "• <code>!запретить цитаты [срок|навсегда]</code> / <code>!разрешить цитаты</code> — управление цитатником\n"
-        "• <code>!отчёт админов [7|30]</code> — отчёт по работе администрации\n"
-        "• <code>!аналитика [7|30]</code> — график активности чата по часам (МСК)\n"
-        "• <code>+приветствие &lt;текст&gt;</code> / <code>-приветствие</code> — задать / удалить приветствие\n"
-        "• <code>+правила &lt;текст&gt;</code> / <code>-правила</code> — задать / удалить правила",
+        "🛡 Модерация и аналитика",
+        "<b>⚖️ Наказания и порядок</b>\n"
+        "<blockquote>"
+        "🔸 <code>!мут &lt;срок&gt; [причина]</code> — мут от 1м до 30д <i>(навсегда нельзя!)</i>\n"
+        "🔸 <code>!размут</code> • <code>!мутлист</code> — снять / список мутов\n"
+        "🔸 <code>!пред [причина]</code> • <code>!снять пред</code> • <code>!преды</code>\n"
+        "🔸 <code>!кик [причина]</code> — исключить из беседы\n"
+        "🔸 <code>!бан [срок|навсегда] [причина]</code> • <code>!разбан</code> • <code>!банлист</code>\n"
+        "🔸 <code>!удалить</code> <i>(ответом)</i> • <code>!история</code> — нарушения"
+        "</blockquote>\n"
+        "<b>📢 Управление беседой</b>\n"
+        "<blockquote>"
+        "🔸 <code>!общий сбор [текст]</code> — уведомить всю беседу\n"
+        "🔸 <code>!чат закрыть</code> / <code>!чат открыть</code> — режим тишины\n"
+        "🔸 <code>!закрепить</code> / <code>!открепить</code> — работа с закрепом\n"
+        "🔸 <code>!запретить цитаты [срок|навсегда]</code> / <code>!разрешить цитаты</code>\n"
+        "🔸 <code>+приветствие</code> / <code>-приветствие</code> • <code>+правила</code> / <code>-правила</code>"
+        "</blockquote>\n"
+        "<b>📊 Аналитика и отчёты</b>\n"
+        "<blockquote>"
+        "🔸 <code>!отчёт админов [7|30]</code> — сводка работы персонала\n"
+        "🔸 <code>!аналитика [7|30]</code> — график активности по часам (МСК)"
+        "</blockquote>",
     ),
     "ranks": (
-        "🎖 Система рангов",
-        "• <code>!ранги</code> — список всех рангов и их прав\n"
-        "• <code>!ранг</code> — узнать свой ранг или ранг участника\n"
-        "• <code>!кто админ</code> — список персонала по рангам\n"
-        "• <code>!повысить [уровень]</code> / <code>!понизить</code> / <code>!снять</code> — управление рангами\n\n"
-        "<b>Только для владельца беседы (ранг Создатель):</b>\n"
-        "• <code>!создать ранг &lt;1-99&gt; &lt;название&gt;</code> — добавить новый ранг\n"
-        "• <code>!переименовать ранг &lt;ур&gt; &lt;новое название&gt;</code> — изменить название\n"
-        "• <code>!значок ранга &lt;ур&gt; &lt;смайлик&gt;</code> — задать смайлик (в т.ч. для Создателя 100!)\n"
-        "• <code>!права ранга &lt;ур&gt;</code> — гибкая настройка прав кнопками\n"
-        "• <code>!удалить ранг &lt;ур&gt;</code> — удалить кастомный ранг",
+        "🎖 Система рангов SchoolVips",
+        "<b>📋 Просмотр и назначения</b>\n"
+        "<blockquote>"
+        "🔹 <code>!ранги</code> — вся иерархия рангов и их права\n"
+        "🔹 <code>!ранг [@user]</code> — узнать ранг участника\n"
+        "🔹 <code>!кто админ</code> — список администрации\n"
+        "🔹 <code>!повысить [ур]</code> • <code>!понизить</code> • <code>!снять</code>"
+        "</blockquote>\n"
+        "<b>👑 Настройка структуры рангов (Владелец)</b>\n"
+        "<blockquote>"
+        "🔸 <code>!создать ранг &lt;1-99&gt; &lt;название&gt;</code> — новый ранг\n"
+        "🔸 <code>!переименовать ранг &lt;ур&gt; &lt;имя&gt;</code> — сменить имя\n"
+        "🔸 <code>!значок ранга &lt;ур&gt; &lt;смайлик&gt;</code> — задать эмодзи\n"
+        "🔸 <code>!права ранга &lt;ур&gt;</code> • <code>!удалить ранг &lt;ур&gt;</code>"
+        "</blockquote>",
     ),
     "marriages": (
-        "💍 Система браков",
-        "• <code>!брак</code> (ответом или <code>@user</code>) — сделать предложение\n"
-        "• <code>!мой брак</code> — информация о вашем браке и прогресс\n"
-        "• <code>!браки</code> — список всех браков с фильтром по категориям\n"
-        "• <code>!брачная ночь</code> — провести брачную ночь с супругом (+XP и SV)\n"
-        "• <code>!родить [имя]</code> — родить ребёнка в браке\n"
-        "• <code>!ребёнок</code> — карточка малыша (кормить, выгуливать! Без ухода он погибнет)\n"
-        "• <code>!имя ребёнка &lt;имя&gt;</code> — задать/изменить имя ребёнка\n"
-        "• <code>!развод</code> — расторгнуть брак\n\n"
-        "<b>Категории браков SchoolVips:</b>\n"
-        "• 💍 Обычный брак — до 3 месяцев\n"
-        "• 💞 Крепкий брак — от 3 месяцев\n"
-        "• 💛 Золотой брак — от 6 месяцев\n"
-        "• 👑 Лучший брак SV — от 12 месяцев и более",
+        "💍 Система браков и семьи",
+        "<b>💞 Команды для пар</b>\n"
+        "<blockquote>"
+        "🔹 <code>!брак [@user]</code> — сделать предложение\n"
+        "🔹 <code>!мой брак</code> • <code>!браки</code> — стаж и список пар\n"
+        "🔹 <code>!брачная ночь</code> — +XP и SV раз в 12 часов\n"
+        "🔹 <code>!родить [имя]</code> • <code>!ребёнок</code> • <code>!имя ребёнка</code>\n"
+        "🔹 <code>!развод</code> — расторгнуть брак"
+        "</blockquote>\n"
+        "<b>🏆 Категории браков по стажу</b>\n"
+        "<blockquote>"
+        "💍 <b>Обычный</b> — до 3 мес.  •  💞 <b>Крепкий</b> — от 3 мес.\n"
+        "💛 <b>Золотой</b> — от 6 мес.  •  👑 <b>Лучший брак SV</b> — от 12 мес."
+        "</blockquote>",
     ),
     "fun": (
-        "🎮 Веселье, экономика и питомцы",
-        "• <code>!кнб [ставка]</code> — Камень-Ножницы-Бумага между участниками\n"
-        "• <code>!крестики [ставка]</code> — Крестики-нолики 1 на 1 (❌ против ⭕)\n"
-        "• <code>!дуэль [@user] [ставка]</code> — Дуэль на диглах 1 на 1 в стиле CS 1.6\n"
-        "• <code>!блэкджек &lt;ставка&gt;</code> / <code>!21 &lt;ставка&gt;</code> — Блэкджек (21 очко) против дилера\n"
-        "• <code>!сапёр &lt;ставка&gt; [мин]</code> — Сапёр 4×4 на SV с растущим множителем\n"
-        "• <code>!русская рулетка [ставка]</code> / <code>!рр [ставка]</code> — Русская рулетка для 2–6 игроков\n"
-        "• <code>!крокодил</code> / <code>!стоп крокодил</code> — объясни загаданное случайное слово чату\n"
-        "• <code>!бунт</code> / <code>!стоп бунт</code> — кооперативный ивент «Бунт на зоне!» против Саймона\n"
-        "• <code>!суд</code> / <code>!стоп суд</code> — ролевая игра «Суд SchoolVips» с ролями и присяжными\n"
-        "• <code>!гартик</code> / <code>!стоп гартик</code> — игра «Гартик» (рисуй тему в Paint в ЛС + анонимное голосование 1–5 ⭐)\n"
-        "• <code>!кейсы</code> / <code>!кейс</code> (250 SV) / <code>!инвентарь</code> — кейсы CS 1.6 и скины\n"
-        "• <code>!мафия</code> / <code>!стоп мафия</code> — полноценная Мафия с секретными ролями в ЛС и ночной тишиной\n"
-        "• <code>!покер [ставка]</code> — Техасский Холдем (1 победитель забирает весь банк SV!)\n"
-        "• <code>!угадайка &lt;ставка&gt; [1-10]</code> — угадай число от 1 до 10 и забери выигрыш ×1.5!\n"
-        "• <code>!рулетка &lt;ставка&gt; [красное|черное|зеленое|0-36]</code> — рулетка на SV (КД 1 мин.)\n"
-        "• <code>!ударить</code> / <code>!шлёпнуть</code> / <code>!подарить</code> / <code>!обнять</code> / <code>!поцеловать</code> (все: <code>!рп</code>)\n"
-        "• <code>!вероятность &lt;событие&gt;</code> — какова вероятность, что...\n"
-        "• <code>!кто &lt;текст&gt;</code> / <code>!выбери А или Б</code> / <code>!шар &lt;вопрос&gt;</code> / <code>!кубик</code>\n"
-        "• <code>!награда</code> — ежедневная награда (<b>+5 опыта в день</b> + SV-коины)\n"
-        "• <code>!ферма</code> — сбор SV-коинов раз в 4 часа • <code>!баланс</code> • <code>!передать</code>\n"
-        "• <code>!клан</code> / <code>!создать клан &lt;имя&gt;</code> (2 500 SV) / <code>!топ кланов</code> — кланы, казна и иерархия\n"
-        "• <code>!подарки</code> / <code>!подарить подарок</code> / <code>!мои подарки</code> — подарки в профиль <code>!кто я</code>\n"
-        "• <code>!бизнесы</code> / <code>!бизнес</code> / <code>!топ бизнесов</code> — виртуальные бизнесы с прокачкой\n"
-        "• <code>!питомцы</code> — магазин питомцев • <code>!купить питомца &lt;№&gt;</code>\n"
-        "• <code>!питомец</code> — кормить, прокачивать, отправлять на прогулку\n"
-        "• <code>!имя питомца &lt;кличка&gt;</code> • <code>!топ питомцев</code>",
+        "🎮 Веселье, Mini App игры и Экономика",
+        "<b>🔥 Mini App Игры (на интерес, прямо в Telegram!)</b>\n"
+        "<blockquote>"
+        "🎨 <code>!гартик</code> — рисуй тему в Paint + оценка 1–5 ⭐\n"
+        "📞 <code>!телефон</code> — «Сломанный телефон» (фраза → рисунок → догадка!)\n"
+        "🚢 <code>!морской бой</code> — классический бой 10×10 1 на 1\n"
+        "🎯 <code>!тир</code> • <code>!топ тира</code> — CS 1.6 Aim-Тир на реакцию!"
+        "</blockquote>\n"
+        "<b>🎭 Компанейские игры в чате</b>\n"
+        "<blockquote>"
+        "🕵️ <code>!мафия</code> • ⚖️ <code>!суд</code> • 🐊 <code>!крокодил</code> • 🚨 <code>!бунт</code>\n"
+        "🔫 <code>!рр [ставка]</code> <i>(Рус. рулетка)</i> • 🃏 <code>!покер [ставка]</code>"
+        "</blockquote>\n"
+        "<b>🎲 Дуэли, Ставки и Кейсы CS 1.6</b>\n"
+        "<blockquote>"
+        "🔫 <code>!дуэль [ставка]</code> • ✂️ <code>!кнб [ставка]</code> • ❌ <code>!крестики</code>\n"
+        "🃏 <code>!21 &lt;ставка&gt;</code> • 💣 <code>!сапёр &lt;ставка&gt;</code> • 🎰 <code>!рулетка &lt;ставка&gt;</code>\n"
+        "🔢 <code>!угадайка &lt;ставка&gt;</code> <i>(×1.5)</i> • 📦 <code>!кейсы</code> • <code>!кейс</code> • <code>!инвентарь</code>"
+        "</blockquote>\n"
+        "<b>💰 Экономика, Кланы, Бизнесы и Питомцы</b>\n"
+        "<blockquote>"
+        "🎁 <code>!награда</code> (+5 XP) • 🌾 <code>!ферма</code> • 💳 <code>!баланс</code> • 💸 <code>!передать</code>\n"
+        "🏴 <code>!клан</code> • 🏢 <code>!бизнесы</code> / <code>!бизнес</code> • 🎁 <code>!подарки</code>\n"
+        "🐾 <code>!питомцы</code> • <code>!питомец</code> • <code>!топ питомцев</code>"
+        "</blockquote>\n"
+        "<b>🎭 RP-действия и гадания</b>\n"
+        "<blockquote>"
+        "💬 <code>!рп</code> • <code>!вероятность</code> • <code>!кто ...</code> • <code>!выбери А или Б</code> • <code>!шар</code> • <code>!кубик</code>"
+        "</blockquote>",
     ),
     "servers": (
         "🔫 Мониторинг серверов CS 1.6",
-        "• <code>!сервер</code> / <code>сервер</code> (без «!», в любом регистре) — онлайн, карта и игроки CS 1.6\n"
-        "• <code>!сервер 1</code> / <code>сервер 1</code> — открыть конкретный сервер проекта\n\n"
-        "<b>Только для владельца беседы:</b>\n"
-        "• <code>+сервер IP:PORT [название]</code> — добавить сервер CS 1.6\n"
-        "• <code>-сервер &lt;номер или IP&gt;</code> — удалить сервер",
+        "<b>📡 Живой онлайн и игроки</b>\n"
+        "<blockquote>"
+        "🔹 <code>сервер</code> <i>(без «!», с любой буквы)</i> или <code>!сервер</code> — онлайн, карта, IP и игроки\n"
+        "🔹 <code>сервер 1</code> / <code>!сервер 2</code> — открыть конкретный сервер"
+        "</blockquote>\n"
+        "<b>⚙️ Управление списком серверов (Владелец)</b>\n"
+        "<blockquote>"
+        "🔸 <code>+сервер IP:PORT [название]</code> — добавить сервер CS 1.6\n"
+        "🔸 <code>-сервер &lt;номер или IP&gt;</code> — удалить сервер"
+        "</blockquote>",
     ),
     "owner": (
         "👑 Главная админ-панель владельца",
-        "• <code>!панель</code> / <code>!админка</code> (или <code>/admin</code> в ЛС бота) — открыть интерактивную панель владельца\n\n"
-        "<b>Быстрые команды владельца в чате:</b>\n"
-        "• <code>!выдать опыт</code> / <code>!забрать опыт</code> / <code>!установить уровень</code>\n"
-        "• <code>!выдать баланс</code> / <code>!забрать баланс</code> / <code>!установить баланс</code>\n"
-        "• <code>!выдать питомца &lt;№&gt;</code> / <code>!забрать питомца</code>\n"
-        "• <code>+приветствие &lt;текст&gt;</code> / <code>-приветствие</code>\n"
-        "• <code>+правила &lt;текст&gt;</code> / <code>-правила</code>\n"
-        "• <code>!+заметка &lt;имя&gt; &lt;текст&gt;</code> / <code>!-заметка &lt;имя&gt;</code>",
+        "<b>🎛 Интерактивная панель управления</b>\n"
+        "<blockquote>"
+        "👑 <code>!панель</code> / <code>!админка</code> <i>(или <code>/admin</code> в ЛС)</i> — все настройки, анти-мат, капча, логи, бэкапы и роли"
+        "</blockquote>\n"
+        "<b>⚡ Быстрые команды владельца</b>\n"
+        "<blockquote>"
+        "🔸 <code>!выдать опыт</code> / <code>!забрать опыт</code> / <code>!установить уровень</code>\n"
+        "🔸 <code>!выдать баланс</code> / <code>!забрать баланс</code> / <code>!установить баланс</code>\n"
+        "🔸 <code>!выдать питомца &lt;№&gt;</code> / <code>!забрать питомца</code>\n"
+        "🔸 <code>!+заметка &lt;имя&gt; &lt;текст&gt;</code> / <code>!-заметка &lt;имя&gt;</code>"
+        "</blockquote>",
     ),
 }
 
 
-def _build_help_view(section: str = "general") -> tuple[str, InlineKeyboardMarkup]:
+def _build_help_view(
+    section: str = "general", *, include_owner: bool = False
+) -> tuple[str, InlineKeyboardMarkup]:
+    if section == "owner" and not include_owner:
+        section = "general"
     title, body = _HELP_SECTIONS.get(section, _HELP_SECTIONS["general"])
     text = (
         f"📖 <b>{esc(BOT_DISPLAY_NAME)} — Справочник команд</b>\n"
-        f"Все команды вызываются через восклицательный знак <code>!</code>\n\n"
-        f"<b>{title}</b>\n{body}"
+        f"<i>Команды вызываются через <code>!</code> • Выберите нужный раздел ниже:</i>\n\n"
+        f"✨ <b>{title}</b>\n\n{body}"
     )
 
     def _b(label: str, key: str) -> InlineKeyboardButton:
         mark = "• " if section == key else ""
         return InlineKeyboardButton(text=f"{mark}{label}", callback_data=f"help:{key}")
 
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [_b("📌 Общее", "general"), _b("🛡 Модерация", "mod")],
-            [_b("🎖 Ранги", "ranks"), _b("💍 Браки", "marriages")],
-            [_b("🎮 Веселье и Питомцы", "fun"), _b("🔫 Серверы CS 1.6", "servers")],
-            [_b("👑 Панель владельца", "owner")],
-        ]
-    )
-    return text, kb
+    rows: list[list[InlineKeyboardButton]] = [
+        [_b("📌 Общее", "general"), _b("🛡 Модерация", "mod")],
+        [_b("🎖 Ранги", "ranks"), _b("💍 Браки", "marriages")],
+        [_b("🎮 Веселье", "fun"), _b("🔫 Серверы", "servers")],
+    ]
+    if include_owner:
+        rows.append([_b("👑 Панель владельца", "owner")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _is_help_owner(
+    bot: Bot, db: Database, config: Config, chat_type: str, chat_id: int, user_id: int
+) -> bool:
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return await is_chat_owner(bot, db, config, chat_id, user_id)
+    if user_id in config.owner_ids:
+        return True
+    owned = await db.get_owner_chats(user_id, config.owner_ids)
+    return bool(owned)
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) -> None:
-    """Приветствие бота в личных сообщениях или по /start (включая deep-link входа в Мафию)."""
+    """Приветствие бота в личных сообщениях или по /start (включая deep-link игр)."""
     if message.chat.type != ChatType.PRIVATE:
-        text, kb = _build_help_view("general")
+        is_own = (
+            await _is_help_owner(bot, db, config, message.chat.type, message.chat.id, message.from_user.id)
+            if message.from_user
+            else False
+        )
+        text, kb = _build_help_view("general", include_owner=is_own)
         await message.reply(text, reply_markup=kb)
         return
 
-    # Поддержка deep-link /start mafia_<chat_id> и /start court_<chat_id>
+    # Поддержка deep-link игр и признаний
     if message.text and message.from_user:
         parts = message.text.strip().split(maxsplit=1)
         if len(parts) == 2 and parts[1].startswith("mafia_"):
@@ -223,11 +267,35 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
                 res = await join_gartic_from_deeplink(bot, db, int(raw_cid), message.from_user)
                 await message.reply(res)
                 return
+        if len(parts) == 2 and parts[1].startswith("phone_"):
+            raw_cid = parts[1][6:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.phone import join_phone_from_deeplink
+
+                res = await join_phone_from_deeplink(bot, db, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
+        if len(parts) == 2 and parts[1].startswith("bs_"):
+            raw_cid = parts[1][3:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.battleship import join_bs_from_deeplink
+
+                res = await join_bs_from_deeplink(bot, db, config, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
+        if len(parts) == 2 and parts[1].startswith("aim_"):
+            raw_cid = parts[1][4:]
+            if raw_cid.lstrip("-").isdigit():
+                from handlers.aim_trainer import join_aim_from_deeplink
+
+                res = await join_aim_from_deeplink(bot, db, int(raw_cid), message.from_user)
+                await message.reply(res)
+                return
         if len(parts) == 2 and parts[1] == "confess":
             await message.reply(
                 "💌 <b>Анонимные признания SchoolVips</b>\n\n"
                 "Отправьте прямо сюда сообщение в формате:\n"
-                "<code>!признание Ваш анонимный текст</code>\n\n"
+                "<code>/confess Ваш анонимный текст</code> или <code>!признание Ваш текст</code>\n\n"
                 "<i>Ваше имя в беседе скрыто (длина: 5–600 символов, КД 10 минут).</i>"
             )
             return
@@ -256,30 +324,40 @@ async def cmd_start(message: Message, bot: Bot, db: Database, config: Config) ->
         f"Фирменный чат-менеджер для официальной беседы проекта <b>SchoolVips</b> (Counter-Strike 1.6).\n"
         f"🔫 Сервер JailBreak: <code>{esc(MAIN_SERVER_NAME)}</code>\n\n"
         f"<b>Мои возможности:</b>\n"
-        f"• 👋 Автоприветствия и правила беседы\n"
-        f"• 🎖 Гибкая система рангов (ранг Создателя строго у владельца)\n"
-        f"• 🛡 Модерация: <code>!кик</code>, <code>!бан</code>, <code>!мут</code>, <code>!удалить</code>, <code>!пред</code>\n"
-        f"• 💍 Система браков со статусами до «Лучший брак SV»\n"
-        f"• 🎮 КНБ, RP-действия, <code>!вероятность</code>, <code>!награда</code> (+5 XP/день), питомцы\n"
-        f"• 📡 Живой онлайн серверов CS 1.6 (<code>+сервер IP</code>, <code>!сервер</code>)\n"
-        f"• 👑 Главная админ-панель владельца (<code>!панель</code> / <code>/admin</code>)",
+        f"• 👋 Автоприветствия, анти-бот капча и правила беседы\n"
+        f"• 🎖 Гибкая система рангов и умная автомодерация\n"
+        f"• 💍 Система браков, питомцы, кланы, бизнесы и кейсы CS 1.6\n"
+        f"• 🎨 Mini App игры: Гартик, Сломанный телефон, Морской бой, CS 1.6 Aim-Тир!\n"
+        f"• 📡 Живой онлайн серверов CS 1.6 (<code>сервер</code> / <code>!сервер</code>)",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
 @router.message(PrefixCommand("помощь", "команды", "хелп", "help"))
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    text, kb = _build_help_view("general")
+async def cmd_help(message: Message, bot: Bot, db: Database, config: Config) -> None:
+    is_own = (
+        await _is_help_owner(bot, db, config, message.chat.type, message.chat.id, message.from_user.id)
+        if message.from_user
+        else False
+    )
+    text, kb = _build_help_view("general", include_owner=is_own)
     await message.reply(text, reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("help:"))
-async def cb_help(callback: CallbackQuery) -> None:
-    if not callback.data or not callback.message:
+async def cb_help(callback: CallbackQuery, bot: Bot, db: Database, config: Config) -> None:
+    if not callback.data or not callback.message or not callback.from_user:
         return
     section = callback.data.split(":", 1)[1]
-    text, kb = _build_help_view(section)
+    is_own = await _is_help_owner(
+        bot, db, config, callback.message.chat.type, callback.message.chat.id, callback.from_user.id
+    )
+    if section == "owner" and not is_own:
+        await callback.answer("👑 Раздел «Панель владельца» доступен только владельцу беседы!", show_alert=True)
+        return
+
+    text, kb = _build_help_view(section, include_owner=is_own)
     try:
         await callback.message.edit_text(text, reply_markup=kb)
     except TelegramBadRequest:

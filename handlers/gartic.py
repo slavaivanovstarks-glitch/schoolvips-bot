@@ -950,6 +950,7 @@ async def cb_gartic_actions(
 @router.message(
     F.chat.type == ChatType.PRIVATE,
     F.photo | F.document,
+    F.from_user.func(lambda u: u is not None and u.id in _USER_DRAWING_CHAT),
 )
 async def dm_gartic_photo_fallback(message: Message, bot: Bot) -> None:
     """Если игрок отправил картинку прямо в ЛС во время фазы рисования — принимаем её в игру!"""
