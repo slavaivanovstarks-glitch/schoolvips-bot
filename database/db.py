@@ -85,6 +85,7 @@ _ALLOWED_MEMBER_FIELDS = {
     "last_bday_greet_year",
     "confession_banned",
     "last_confession_at",
+    "automod_exempt",
     "last_chat_reward_at",
     "last_rep_given_at",
     "last_seen_at",
@@ -220,6 +221,7 @@ class Database:
                 last_bday_greet_year INTEGER NOT NULL DEFAULT 0,
                 confession_banned INTEGER NOT NULL DEFAULT 0,
                 last_confession_at INTEGER NOT NULL DEFAULT 0,
+                automod_exempt INTEGER NOT NULL DEFAULT 0,
                 last_chat_reward_at INTEGER NOT NULL DEFAULT 0,
                 last_rep_given_at INTEGER NOT NULL DEFAULT 0,
                 joined_at INTEGER NOT NULL,
@@ -461,6 +463,20 @@ class Database:
                 PRIMARY KEY (chat_id, day_key, hour_msk)
             );
             CREATE INDEX IF NOT EXISTS idx_hourly_chat_day ON chat_hourly_stats(chat_id, day_key);
+
+            CREATE TABLE IF NOT EXISTS aim_records (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                best_score INTEGER NOT NULL DEFAULT 0,
+                best_accuracy INTEGER NOT NULL DEFAULT 0,
+                best_headshots INTEGER NOT NULL DEFAULT 0,
+                best_reaction_ms INTEGER NOT NULL DEFAULT 0,
+                best_combo INTEGER NOT NULL DEFAULT 0,
+                games_played INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_aim_chat_score ON aim_records(chat_id, best_score DESC);
             """
         )
         # Безопасная миграция для уже существующих БД
@@ -561,6 +577,7 @@ class Database:
             ("last_bday_greet_year", "INTEGER NOT NULL DEFAULT 0"),
             ("confession_banned", "INTEGER NOT NULL DEFAULT 0"),
             ("last_confession_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("automod_exempt", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col_name, col_ddl in new_cm_migrations:
             if col_name not in cm_cols:
@@ -2962,3 +2979,88 @@ class Database:
             reverse=True,
         )
         return report
+
+    # ==========================================================================
+    # Персональный иммунитет от автомодерации (анти-мат / анти-реклама)
+    # ==========================================================================
+    async def list_automod_exempt_members(self, chat_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT cm.user_id, cm.nickname, cm.rank_level, u.full_name, u.username_display
+            FROM chat_members cm
+            LEFT JOIN users u ON u.user_id = cm.user_id
+            WHERE cm.chat_id = ? AND cm.automod_exempt = 1
+            ORDER BY u.full_name ASC
+            """,
+            (chat_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Рекорды CS 1.6 Aim-Тира (чисто статистика и слава, без SV и XP!)
+    # ==========================================================================
+    async def upsert_aim_record(
+        self,
+        chat_id: int,
+        user_id: int,
+        score: int,
+        accuracy: int,
+        headshots: int,
+        avg_reaction_ms: int,
+        max_combo: int,
+    ) -> tuple[bool, int]:
+        """Обновить личный рекорд в тире. Возвращает (побит_личный_рекорд, лучший_счёт)."""
+        now = int(time.time())
+        cur = await self.conn.execute(
+            "SELECT best_score FROM aim_records WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            await self.conn.execute(
+                """
+                INSERT INTO aim_records (
+                    chat_id, user_id, best_score, best_accuracy, best_headshots,
+                    best_reaction_ms, best_combo, games_played, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (chat_id, user_id, score, accuracy, headshots, avg_reaction_ms, max_combo, now),
+            )
+            await self.conn.commit()
+            return True, score
+
+        old_best = int(row["best_score"])
+        if score > old_best:
+            await self.conn.execute(
+                """
+                UPDATE aim_records
+                SET best_score = ?, best_accuracy = ?, best_headshots = ?,
+                    best_reaction_ms = ?, best_combo = ?, games_played = games_played + 1, updated_at = ?
+                WHERE chat_id = ? AND user_id = ?
+                """,
+                (score, accuracy, headshots, avg_reaction_ms, max_combo, now, chat_id, user_id),
+            )
+            await self.conn.commit()
+            return True, score
+
+        await self.conn.execute(
+            "UPDATE aim_records SET games_played = games_played + 1 WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await self.conn.commit()
+        return False, old_best
+
+    async def get_top_aim_records(self, chat_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT ar.*, cm.nickname, u.full_name, u.username_display
+            FROM aim_records ar
+            LEFT JOIN users u ON u.user_id = ar.user_id
+            LEFT JOIN chat_members cm ON cm.chat_id = ar.chat_id AND cm.user_id = ar.user_id
+            WHERE ar.chat_id = ?
+            ORDER BY ar.best_score DESC, ar.best_accuracy DESC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
