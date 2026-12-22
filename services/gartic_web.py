@@ -581,11 +581,16 @@ async def _handle_submit_drawing(request: web.Request) -> web.Response:
 
 
 def create_gartic_web_app() -> web.Application:
+    from services.aim_web import register_aim_routes
+    from services.battleship_web import register_battleship_routes
+
     app = web.Application(client_max_size=4 * 1024 * 1024)
     app.router.add_get("/", _handle_health)
     app.router.add_get("/health", _handle_health)
     app.router.add_get("/gartic/draw", _handle_draw_page)
     app.router.add_post("/gartic/submit", _handle_submit_drawing)
+    register_battleship_routes(app)
+    register_aim_routes(app)
     return app
 
 
