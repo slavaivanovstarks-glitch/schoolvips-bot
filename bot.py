@@ -25,6 +25,7 @@ from services.gartic_web import start_gartic_web_server
 from services.scheduler import (
     birthday_greeting_worker,
     children_care_worker,
+    new_year_greeting_worker,
     punishment_expiration_worker,
 )
 
@@ -123,6 +124,10 @@ async def main() -> None:
         birthday_greeting_worker(bot, db, interval_seconds=1800),
         name="birthday_scheduler",
     )
+    new_year_task = asyncio.create_task(
+        new_year_greeting_worker(bot, db),
+        name="new_year_scheduler",
+    )
 
     try:
         me = await bot.get_me()
@@ -138,7 +143,7 @@ async def main() -> None:
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
-        for task in (scheduler_task, children_task, birthday_task):
+        for task in (scheduler_task, children_task, birthday_task, new_year_task):
             task.cancel()
             try:
                 await task
