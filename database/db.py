@@ -56,6 +56,10 @@ _ALLOWED_CHAT_FIELDS = {
     "automod_exempt_rank",
     "log_chat_id",
     "captcha_enabled",
+    "new_year_enabled",
+    "new_year_text",
+    "new_year_photo_id",
+    "new_year_last_sent_year",
 }
 
 _ALLOWED_MEMBER_FIELDS = {
@@ -177,6 +181,10 @@ class Database:
                 automod_exempt_rank INTEGER NOT NULL DEFAULT 1,
                 log_chat_id INTEGER DEFAULT NULL,
                 captcha_enabled INTEGER NOT NULL DEFAULT 1,
+                new_year_enabled INTEGER NOT NULL DEFAULT 1,
+                new_year_text TEXT DEFAULT NULL,
+                new_year_photo_id TEXT DEFAULT NULL,
+                new_year_last_sent_year INTEGER NOT NULL DEFAULT 0,
                 default_servers_seeded INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
@@ -528,6 +536,10 @@ class Database:
             ("automod_exempt_rank", "INTEGER NOT NULL DEFAULT 1"),
             ("log_chat_id", "INTEGER DEFAULT NULL"),
             ("captcha_enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("new_year_enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("new_year_text", "TEXT DEFAULT NULL"),
+            ("new_year_photo_id", "TEXT DEFAULT NULL"),
+            ("new_year_last_sent_year", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col_name, col_ddl in new_chat_migrations:
             if col_name not in chat_cols:
@@ -3064,3 +3076,21 @@ class Database:
             (chat_id, limit),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    # ==========================================================================
+    # Новогодние поздравления (1 января 00:00 МСК)
+    # ==========================================================================
+    async def list_due_new_year_chats(self, year: int) -> list[dict[str, Any]]:
+        """Все групповые беседы, которым ещё не отправлено новогоднее поздравление в этом году."""
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM chats
+            WHERE new_year_enabled = 1
+              AND new_year_last_sent_year < ?
+              AND chat_id < 0
+            ORDER BY chat_id ASC
+            """,
+            (int(year),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
