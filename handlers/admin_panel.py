@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -27,7 +28,11 @@ from handlers.birthdays import format_birthday_date, parse_birthday_ddmm
 from services.a2s import parse_server_address, query_cs16_server
 from services.admin_log import send_moderation_log
 from services.permissions import get_effective_rank, is_chat_owner
-from services.scheduler import restore_user_chat_permissions
+from services.scheduler import (
+    DEFAULT_NEW_YEAR_PHOTO_PATH,
+    restore_user_chat_permissions,
+    send_new_year_greeting,
+)
 from services.target_resolver import resolve_target_user
 from utils.command_filter import PrefixCommand
 from utils.constants import (
@@ -39,6 +44,7 @@ from utils.constants import (
     DEFAULT_BLACKJACK_COOLDOWN,
     DEFAULT_CROCODILE_COOLDOWN,
     DEFAULT_MINES_COOLDOWN,
+    DEFAULT_NEW_YEAR_TEXT,
     DEFAULT_RIOT_COOLDOWN,
     DEFAULT_RIOT_REWARD,
     DEFAULT_RUSSIAN_ROULETTE_COOLDOWN,
@@ -51,6 +57,7 @@ from utils.constants import (
     get_marriage_tier,
 )
 from utils.formatting import (
+    MSK_TZ,
     calculate_level,
     esc,
     format_coins,
@@ -90,6 +97,8 @@ class AdminInputStates(StatesGroup):
     remove_stopword = State()
     set_log_chat = State()
     add_log_recipient = State()
+    set_ny_text = State()
+    set_ny_photo = State()
     restore_db = State()
 
 
@@ -153,6 +162,9 @@ async def _render_home(db: Database, chat_id: int) -> tuple[str, InlineKeyboardM
             [
                 InlineKeyboardButton(text="🛡 Автомодерация", callback_data=f"adm:amod:{chat_id}"),
                 InlineKeyboardButton(text="📋 Логи админов", callback_data=f"adm:logs:{chat_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🎄 Новый год (Поздравление 00:00 МСК)", callback_data=f"adm:ny:{chat_id}"),
             ],
             [
                 InlineKeyboardButton(text="💾 Бэкап БД", callback_data=f"adm:backup:{chat_id}"),
@@ -1954,6 +1966,113 @@ async def cb_admin_panel(
         )
         return
 
+    # ----- Вкладка «🎄 Новый год» (автопоздравление 1 января в 00:00 МСК) -----
+    if section == "ny":
+        chat = await db.ensure_chat(chat_id)
+        if len(parts) >= 4:
+            op = parts[3]
+            if op == "tog":
+                cur_en = int(chat.get("new_year_enabled", 1))
+                await db.update_chat_fields(chat_id, new_year_enabled=0 if cur_en else 1)
+                await callback.answer(
+                    "Автопоздравление отключено ❌" if cur_en else "Автопоздравление включено ✅"
+                )
+            elif op == "text":
+                await state.set_state(AdminInputStates.set_ny_text)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "✏️ <b>Новогодний текст поздравления</b>\n\n"
+                    "Отправьте сюда новый текст поздравления для этой беседы (до 3500 символов).\n"
+                    "Чтобы вернуть стандартный текст SchoolVips, отправьте слово <code>стандарт</code>.\n\n"
+                    "<i>Для отмены нажмите кнопку ниже или напишите <code>!отмена</code>.</i>",
+                    _cancel_kb(chat_id, f"adm:ny:{chat_id}"),
+                )
+                return
+            elif op == "photo":
+                await state.set_state(AdminInputStates.set_ny_photo)
+                await state.update_data(adm_chat_id=chat_id)
+                await _safe_edit(
+                    callback,
+                    "🖼 <b>Загрузка новогодней открытки</b>\n\n"
+                    "Отправьте сюда картинку как <b>Фото</b> (не файлом), и бот сохранит её "
+                    "в качестве новогодней открытки для этой беседы.\n\n"
+                    "<i>Для отмены нажмите кнопку ниже или напишите <code>!отмена</code>.</i>",
+                    _cancel_kb(chat_id, f"adm:ny:{chat_id}"),
+                )
+                return
+            elif op == "rsttxt":
+                await db.update_chat_fields(chat_id, new_year_text=None)
+                await callback.answer("Восстановлен стандартный текст поздравления 🔄")
+            elif op == "rstpic":
+                await db.update_chat_fields(chat_id, new_year_photo_id=None)
+                await callback.answer("Восстановлена стандартная открытка SchoolVips 🖼")
+            elif op == "nopic":
+                await db.update_chat_fields(chat_id, new_year_photo_id="none")
+                await callback.answer("Открытка отключена (будет только текст) 🚫")
+            elif op == "rstsent":
+                await db.update_chat_fields(chat_id, new_year_last_sent_year=0)
+                await callback.answer("Статус отправки сброшен — поздравление снова готово ♻️")
+            elif op == "preview":
+                ok, _ = await send_new_year_greeting(
+                    bot,
+                    db,
+                    chat_id,
+                    target_chat_id=callback.from_user.id,
+                    mention_all=False,
+                )
+                if ok:
+                    await callback.answer(
+                        "👁 Предпросмотр открытки и текста отправлен вам в ЛС!",
+                        show_alert=True,
+                    )
+                else:
+                    await callback.answer(
+                        "❌ Не удалось отправить в ЛС. Сначала напишите боту /start в личные сообщения!",
+                        show_alert=True,
+                    )
+                return
+            elif op == "sendconfirm":
+                members_cnt = len(await db.list_all_chat_members(chat_id))
+                confirm_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="🚀 Да, поздравить чат сейчас!",
+                                callback_data=f"adm:ny:{chat_id}:sendnow",
+                            )
+                        ],
+                        [InlineKeyboardButton(text="⬅️ Отмена", callback_data=f"adm:ny:{chat_id}")],
+                    ]
+                )
+                await _safe_edit(
+                    callback,
+                    f"🚀 <b>Подтверждение отправки</b>\n\n"
+                    f"Отправить новогоднюю открытку и поздравление в беседу прямо сейчас "
+                    f"с упоминанием всех участников (<b>{members_cnt}</b>)?\n\n"
+                    f"<i>Если сейчас ещё 31 декабря, автоотправка в 00:00 МСК 1 января останется активной.</i>",
+                    confirm_kb,
+                )
+                return
+            elif op == "sendnow":
+                await callback.answer("🎄 Отправляю поздравление в беседу...")
+                now_m = datetime.now(MSK_TZ)
+                ok, mentioned = await send_new_year_greeting(bot, db, chat_id, mention_all=True)
+                if ok and now_m.month == 1 and now_m.day == 1:
+                    await db.update_chat_fields(chat_id, new_year_last_sent_year=now_m.year)
+                if ok:
+                    text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+                    await _safe_edit(
+                        callback,
+                        f"✅ <b>Поздравление отправлено в беседу!</b> (упомянуто: <b>{mentioned}</b>)\n\n{text_ny}",
+                        kb_ny,
+                    )
+                    return
+
+        text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+        await _safe_edit(callback, text_ny, kb_ny)
+        return
+
     # ----- Бэкап SQLite базы данных -----
     if section == "backup":
         tmp_path: Path | None = None
@@ -2004,6 +2123,95 @@ async def cb_admin_panel(
             cancel_markup,
         )
         return
+
+
+async def _render_new_year_panel(db: Database, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Отрисовать вкладку «🎄 Новый год» для конкретной беседы."""
+    chat = await db.ensure_chat(chat_id)
+    enabled = int(chat.get("new_year_enabled", 1)) == 1
+    custom_txt = (chat.get("new_year_text") or "").strip()
+    eff_text = custom_txt or DEFAULT_NEW_YEAR_TEXT
+    photo_id = chat.get("new_year_photo_id")
+
+    en_str = "✅ Вкл" if enabled else "❌ Выкл"
+    if custom_txt:
+        txt_str = f"✏️ Свой текст ({len(custom_txt)} симв.)"
+    else:
+        txt_str = f"🎨 Стандартный SchoolVips ({len(DEFAULT_NEW_YEAR_TEXT)} симв.)"
+
+    if photo_id == "none":
+        pic_str = "🚫 Без открытки (только текст)"
+    elif isinstance(photo_id, str) and photo_id.strip():
+        pic_str = "📸 Своя загруженная открытка"
+    elif DEFAULT_NEW_YEAR_PHOTO_PATH.exists():
+        pic_str = "🖼 Стандартная открытка SchoolVips 2027"
+    else:
+        pic_str = "⚠️ Файл стандартной открытки не найден"
+
+    now_msk = datetime.now(MSK_TZ)
+    target_year = now_msk.year if (now_msk.month == 1 and now_msk.day == 1) else now_msk.year + 1
+    last_sent = int(chat.get("new_year_last_sent_year", 0))
+
+    if now_msk.month == 1 and now_msk.day == 1:
+        countdown = "🎆 Сегодня <b>1 января</b> (МСК)!"
+    else:
+        next_ny = datetime(target_year, 1, 1, 0, 0, 0, tzinfo=MSK_TZ)
+        rem_sec = max(0, int((next_ny - now_msk).total_seconds()))
+        countdown = f"⏳ До <b>01.01.{target_year} 00:00 МСК</b>: <b>{format_duration_ru(rem_sec, compact=True)}</b>"
+
+    if last_sent >= target_year:
+        sent_str = f"✅ Уже отправлено в <b>{last_sent}</b> году"
+    else:
+        sent_str = f"🕒 Ожидает отправки <b>01.01.{target_year} в 00:00 МСК</b>"
+
+    snippet = esc(eff_text[:220]) + ("…" if len(eff_text) > 220 else "")
+    title = esc(chat["title"] or f"Чат {chat_id}")
+
+    text = (
+        f"🎄 <b>Новый год — Настройка поздравления</b>\n"
+        f"💬 Беседа: <b>{title}</b>\n\n"
+        f"• 🔔 Автоотправка в 00:00 МСК 1 января: <b>{en_str}</b>\n"
+        f"• {countdown}\n"
+        f"• 📬 Статус: {sent_str}\n"
+        f"• 📝 Текст: <b>{txt_str}</b>\n"
+        f"• 🖼 Открытка: <b>{pic_str}</b>\n"
+        f"• 📢 Упоминания: <b>все участники беседы</b>\n\n"
+        f"<b>Начало текста:</b>\n"
+        f"<blockquote>{snippet}</blockquote>"
+    )
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"🔔 Автоотправка 00:00 МСК: {en_str}",
+                callback_data=f"adm:ny:{chat_id}:tog",
+            )
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"adm:ny:{chat_id}:text"),
+            InlineKeyboardButton(text="🖼 Загрузить открытку", callback_data=f"adm:ny:{chat_id}:photo"),
+        ],
+        [
+            InlineKeyboardButton(text="🔄 Стандарт. текст", callback_data=f"adm:ny:{chat_id}:rsttxt"),
+            InlineKeyboardButton(text="🔄 Стандарт. открытка", callback_data=f"adm:ny:{chat_id}:rstpic"),
+        ],
+        [
+            InlineKeyboardButton(text="👁 Предпросмотр (в ЛС)", callback_data=f"adm:ny:{chat_id}:preview"),
+            InlineKeyboardButton(text="🚫 Без открытки", callback_data=f"adm:ny:{chat_id}:nopic"),
+        ],
+        [
+            InlineKeyboardButton(text="🚀 Отправить в чат сейчас", callback_data=f"adm:ny:{chat_id}:sendconfirm"),
+        ],
+    ]
+    if last_sent >= target_year:
+        rows.append([
+            InlineKeyboardButton(
+                text="♻️ Сбросить статус «Отправлено»",
+                callback_data=f"adm:ny:{chat_id}:rstsent",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data=f"adm:home:{chat_id}")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _safe_edit(callback: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
@@ -2576,6 +2784,63 @@ async def fsm_add_log_recipient(
         f"✅ Пользователь <code>{uid}</code> добавлен в список получателей логов в ЛС!\n\n{text}",
         reply_markup=kb,
     )
+
+
+@router.message(AdminInputStates.set_ny_text)
+async def fsm_set_ny_text(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res or not message.text:
+        return
+    chat_id, _ = res
+    raw = message.text.strip()
+    if raw.lower() in ("!отмена", "отмена"):
+        await state.clear()
+        text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+        await message.reply(f"Отменено.\n\n{text_ny}", reply_markup=kb_ny)
+        return
+    if raw.lower() in ("стандарт", "сброс", "default"):
+        await db.update_chat_fields(chat_id, new_year_text=None)
+        await state.clear()
+        text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+        await message.reply(f"🔄 Восстановлен стандартный новогодний текст!\n\n{text_ny}", reply_markup=kb_ny)
+        return
+    if len(raw) > 3500:
+        await message.reply(
+            f"❌ Текст слишком длинный ({len(raw)} симв.). Максимум — <b>3500</b> символов. Сократите и отправьте снова:"
+        )
+        return
+    await db.update_chat_fields(chat_id, new_year_text=raw)
+    await state.clear()
+    text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+    await message.reply(f"✅ Новогодний текст поздравления сохранён!\n\n{text_ny}", reply_markup=kb_ny)
+
+
+@router.message(AdminInputStates.set_ny_photo)
+async def fsm_set_ny_photo(
+    message: Message, state: FSMContext, bot: Bot, db: Database, config: Config
+) -> None:
+    res = await _check_fsm_owner(message, state, bot, db, config)
+    if not res:
+        return
+    chat_id, _ = res
+    if message.text and message.text.strip().lower() in ("!отмена", "отмена"):
+        await state.clear()
+        text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+        await message.reply(f"Отменено.\n\n{text_ny}", reply_markup=kb_ny)
+        return
+    if not message.photo:
+        await message.reply(
+            "❌ Пожалуйста, отправьте картинку именно как <b>Фото</b> (со сжатием, не файлом), "
+            "либо напишите <code>!отмена</code>."
+        )
+        return
+    file_id = message.photo[-1].file_id
+    await db.update_chat_fields(chat_id, new_year_photo_id=file_id)
+    await state.clear()
+    text_ny, kb_ny = await _render_new_year_panel(db, chat_id)
+    await message.reply(f"✅ Новогодняя открытка для этой беседы сохранена!\n\n{text_ny}", reply_markup=kb_ny)
 
 
 @router.message(AdminInputStates.restore_db)
